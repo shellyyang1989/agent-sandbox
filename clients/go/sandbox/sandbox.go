@@ -58,6 +58,12 @@ type Sandbox struct {
 	// terminatingClaim is a claim that rollbackOpen deleted in the foreground
 	// and that Close still waits for.
 	terminatingClaim claimRef
+	// rollbackTargets holds the dependents observed when rollbackOpen deleted
+	// a claim in the foreground.
+	rollbackTargets deletionTargets
+	// closeTargets is the identity snapshot Close captured before teardown.
+	// It is kept on failure so a retry waits for the same objects.
+	closeTargets deletionTargets
 
 	// owner is the managed Client that tracks this handle's claim. It is set
 	// before the handle is shared and is told whenever claimName changes.
@@ -526,6 +532,7 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 
 	s.mu.Lock()
 	name, uid := s.claimName, s.claimUID
+	rollbackTargets := s.captureDeletionTargetsLocked()
 	s.mu.Unlock()
 
 	var cleanupErr error
@@ -548,6 +555,8 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 		// A Close that interrupted this Open waits for the deletion started here.
 		if s.opts.ClaimName == "" && s.opts.WaitForTermination {
 			s.terminatingClaim = claimRef{name, uid}
+			rollbackTargets.claim = deletionRef{name: name, uid: uid}
+			s.rollbackTargets = mergeDeletionTargets(s.rollbackTargets, rollbackTargets)
 		}
 	}
 	s.mu.Unlock()
@@ -565,6 +574,16 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 type claimRef struct {
 	name string
 	uid  k8stypes.UID
+}
+
+// captureDeletionTargetsLocked snapshots the claim, sandbox and pod identities
+// currently held by the handle. Callers must hold s.mu.
+func (s *Sandbox) captureDeletionTargetsLocked() deletionTargets {
+	return deletionTargets{
+		claim:   deletionRef{name: s.claimName, uid: s.claimUID},
+		sandbox: deletionRef{name: s.sandboxName, uid: s.sandboxUID},
+		pod:     deletionRef{name: s.podName},
+	}
 }
 
 // deleteClaim deletes the claim, in the foreground when WaitForTermination is set.
@@ -645,15 +664,37 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 		s.log.Info("in-flight operations did not drain; proceeding with cleanup", "timeout", drainBudget)
 	}
 
-	// Delete claim using the remaining time budget.
+	// Fix the identities before teardown clears them, and keep any snapshot
+	// from an earlier failed Close so retries wait for the same objects.
 	s.mu.Lock()
-	name, uid := s.claimName, s.claimUID
+	current := s.captureDeletionTargetsLocked()
+	if s.opts.WaitForTermination {
+		s.closeTargets = mergeDeletionTargets(s.closeTargets, current)
+		current = s.closeTargets
+	}
+	name, uid := current.claim.name, current.claim.uid
 	terminating := s.terminatingClaim
+	rollbackTargets := s.rollbackTargets
 	s.mu.Unlock()
 
 	cleanupCtx, cancel := context.WithDeadline(context.Background(), closeDeadline)
 	defer cancel()
-	err := s.deleteClaim(cleanupCtx, name, uid)
+
+	var err error
+	waitSet := current
+	if s.opts.WaitForTermination {
+		if resolveErr := s.k8s.resolveDeletionTargetUIDs(cleanupCtx, s.opts.Namespace, &waitSet); resolveErr != nil {
+			err = resolveErr
+		} else {
+			name, uid = waitSet.claim.name, waitSet.claim.uid
+			s.mu.Lock()
+			s.closeTargets = waitSet
+			s.mu.Unlock()
+		}
+	}
+	if err == nil {
+		err = s.deleteClaim(cleanupCtx, name, uid)
+	}
 	deleteSent := err == nil
 	if err == nil && s.opts.WaitForTermination {
 		// The delete above ignores ctx so a cancelled caller still cleans
@@ -668,11 +709,14 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 				cancelWait()
 			}
 		})()
-		for _, c := range []claimRef{{name, uid}, terminating} {
-			if err = s.k8s.waitForClaimDeleted(waitCtx, c.name, s.opts.Namespace, c.uid); err != nil {
-				break
-			}
+		waitSets := []deletionTargets{waitSet}
+		if rollbackTargets.claim.name == "" && terminating.name != "" {
+			rollbackTargets.claim = deletionRef{name: terminating.name, uid: terminating.uid}
 		}
+		if len(rollbackTargets.probes()) > 0 {
+			waitSets = append(waitSets, rollbackTargets)
+		}
+		err = s.k8s.waitForDeletionTargets(waitCtx, s.opts.Namespace, waitSets...)
 	}
 
 	s.mu.Lock()
@@ -698,6 +742,8 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 	}
 	if err == nil {
 		s.terminatingClaim = claimRef{}
+		s.rollbackTargets = deletionTargets{}
+		s.closeTargets = deletionTargets{}
 	}
 	s.mu.Unlock()
 	s.notifyOwner(name)

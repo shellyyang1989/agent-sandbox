@@ -26,6 +26,7 @@ const { mockGet, mockPatch, mockWatch, mockCreateStrategy } = vi.hoisted(
 );
 
 vi.mock("@kubernetes/client-node", () => ({
+  CoreV1Api: vi.fn(),
   CustomObjectsApi: vi.fn(),
   // biome-ignore lint/complexity/useArrowFunction: constructor mock requires function keyword
   Watch: vi.fn().mockImplementation(function () {

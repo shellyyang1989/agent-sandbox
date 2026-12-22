@@ -1187,11 +1187,15 @@ type Options struct {
     CleanupTimeout time.Duration
 
     // WaitForTermination makes Close delete the claim with foreground
-    // propagation and wait until the claim is gone. The wait shares
+    // propagation and wait until the claim, its Sandbox and its Pod are gone
+    // or replaced by objects with different UIDs. The wait shares
     // CleanupTimeout, so raise it above the Pod's termination grace period.
-    // Cancelling the context passed to Close stops the wait. The caller needs
-    // "get" on SandboxClaims. Client.DeleteSandbox on a claim this client does
-    // not track deletes it without waiting. Default: false.
+    // Cancelling the context passed to Close stops the wait. A timeout leaves
+    // the claim in place and keeps the handle retryable with another Close.
+    // The caller needs "get" on SandboxClaims, Sandboxes and Pods plus
+    // "delete" on SandboxClaims. Client.DeleteSandbox and DeleteAll wait for
+    // claims this client tracks; an untracked claim is deleted without waiting.
+    // Default: false.
     WaitForTermination bool
 
     // RequestTimeout is the total timeout for a single SDK method call

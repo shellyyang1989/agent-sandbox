@@ -584,6 +584,160 @@ class TestSandboxTerminateIdempotent(unittest.TestCase):
 
 
 
+class TestSandboxTerminateWait(unittest.TestCase):
+    """`Sandbox.terminate(wait=True)` waits for Claim, Sandbox and Pod."""
+
+    @patch('k8s_agent_sandbox.sandbox.Filesystem')
+    @patch('k8s_agent_sandbox.sandbox.CommandExecutor')
+    @patch('k8s_agent_sandbox.sandbox.create_tracer_manager')
+    @patch('k8s_agent_sandbox.sandbox.SandboxConnector')
+    def _build_sandbox(self, mock_connector, mock_tracer, mock_cmd, mock_files):
+        mock_tracer.return_value = (MagicMock(), MagicMock())
+        helper = MagicMock()
+
+        def _resolve(snapshot, namespace):
+            snapshot.claim.uid = "claim-uid"
+            snapshot.sandbox.uid = "sb-uid"
+            snapshot.pod.uid = "pod-uid"
+
+        helper.resolve_deletion_targets.side_effect = _resolve
+        sandbox = Sandbox(
+            claim_name="my-claim",
+            sandbox_id="my-sandbox",
+            namespace="demo",
+            connection_config=SandboxLocalTunnelConnectionConfig(),
+            tracer_config=SandboxTracerConfig(),
+            k8s_helper=helper,
+        )
+        return sandbox, helper
+
+    def test_wait_false_keeps_default_delete(self):
+        sandbox, helper = self._build_sandbox()
+        sandbox.terminate()
+        helper.delete_sandbox_claim.assert_called_once_with("my-claim", "demo")
+        helper.resolve_deletion_targets.assert_not_called()
+        helper.wait_for_deletion.assert_not_called()
+        self.assertIsNone(sandbox.claim_name)
+
+    def test_wait_deletes_foreground_and_waits_for_all_objects(self):
+        from k8s_agent_sandbox.constants import POD_NAME_ANNOTATION
+
+        sandbox, helper = self._build_sandbox()
+        sandbox._pod_name = "cached-pod"
+        callback = MagicMock()
+        sandbox._on_terminated = callback
+
+        sandbox.terminate(wait=True)
+
+        helper.delete_sandbox_claim.assert_called_once_with(
+            "my-claim", "demo",
+            expected_uid="claim-uid",
+            propagation_policy="Foreground",
+        )
+        args, kwargs = helper.wait_for_deletion.call_args
+        snapshot = args[0]
+        self.assertEqual(snapshot.claim.name, "my-claim")
+        self.assertEqual(snapshot.sandbox.name, "my-sandbox")
+        self.assertEqual(snapshot.pod.name, "cached-pod")
+        self.assertEqual(args[1], "demo")
+        self.assertEqual(kwargs["timeout"], 30.0)
+        self.assertIsNone(sandbox.claim_name)
+        callback.assert_called_once_with(sandbox)
+        del POD_NAME_ANNOTATION
+
+    def test_pod_name_from_annotation_is_captured_before_close_connection(self):
+        from k8s_agent_sandbox.constants import POD_NAME_ANNOTATION
+
+        for annotations, expected in [
+            ({POD_NAME_ANNOTATION: "ann-pod"}, "ann-pod"),
+            ({}, "my-sandbox"),
+        ]:
+            with self.subTest(annotations=annotations):
+                sandbox, helper = self._build_sandbox()
+                helper.get_sandbox.return_value = {"metadata": {"annotations": annotations}}
+                sandbox.terminate(wait=True)
+                snapshot = helper.wait_for_deletion.call_args.args[0]
+                self.assertEqual(snapshot.pod.name, expected)
+                self.assertIsNone(sandbox._pod_name)
+
+    def test_invalid_timeout_rejected_before_close_or_delete(self):
+        import math
+
+        sandbox, helper = self._build_sandbox()
+        for bad in (0, -1, float("nan"), float("inf"), -math.inf):
+            with self.subTest(timeout=bad):
+                with patch.object(sandbox, "close_connection") as mock_close:
+                    with self.assertRaises(ValueError):
+                        sandbox.terminate(wait=True, timeout=bad)
+                mock_close.assert_not_called()
+                helper.delete_sandbox_claim.assert_not_called()
+                helper.wait_for_deletion.assert_not_called()
+
+    def test_timeout_preserves_identity_and_retry_continues(self):
+        sandbox, helper = self._build_sandbox()
+        sandbox._pod_name = "cached-pod"
+        callback = MagicMock()
+        sandbox._on_terminated = callback
+        helper.wait_for_deletion.side_effect = [TimeoutError("still there"), None]
+
+        with self.assertRaises(TimeoutError):
+            sandbox.terminate(wait=True, timeout=5)
+
+        self.assertEqual(sandbox.claim_name, "my-claim")
+        callback.assert_not_called()
+        first_snapshot = helper.wait_for_deletion.call_args.args[0]
+
+        sandbox.terminate(wait=True, timeout=5)
+
+        self.assertEqual(helper.delete_sandbox_claim.call_count, 2)
+        for call_ in helper.delete_sandbox_claim.call_args_list:
+            self.assertEqual(call_.kwargs["propagation_policy"], "Foreground")
+            self.assertEqual(call_.kwargs["expected_uid"], "claim-uid")
+        second_snapshot = helper.wait_for_deletion.call_args.args[0]
+        self.assertIs(second_snapshot, first_snapshot)
+        self.assertEqual(second_snapshot.pod.name, "cached-pod")
+        callback.assert_called_once_with(sandbox)
+        self.assertIsNone(sandbox.claim_name)
+
+    def test_delete_failure_is_not_swallowed_and_keeps_identity(self):
+        sandbox, helper = self._build_sandbox()
+        callback = MagicMock()
+        sandbox._on_terminated = callback
+        helper.delete_sandbox_claim.side_effect = RuntimeError("delete failed")
+
+        with self.assertRaisesRegex(RuntimeError, "delete failed"):
+            sandbox.terminate(wait=True)
+
+        helper.wait_for_deletion.assert_not_called()
+        self.assertEqual(sandbox.claim_name, "my-claim")
+        callback.assert_not_called()
+        self.assertIsNotNone(sandbox._termination_targets)
+
+    def test_claim_already_gone_still_waits_for_dependents(self):
+        sandbox, helper = self._build_sandbox()
+
+        def _resolve(snapshot, namespace):
+            snapshot.claim.gone = True
+
+        helper.resolve_deletion_targets.side_effect = _resolve
+        sandbox.terminate(wait=True)
+
+        helper.delete_sandbox_claim.assert_not_called()
+        helper.wait_for_deletion.assert_called_once()
+        self.assertIsNone(sandbox.claim_name)
+
+    def test_resolve_403_fails_fast(self):
+        from kubernetes import client as k8s_client
+
+        sandbox, helper = self._build_sandbox()
+        helper.resolve_deletion_targets.side_effect = k8s_client.ApiException(status=403)
+        with self.assertRaises(k8s_client.ApiException) as ctx:
+            sandbox.terminate(wait=True)
+        self.assertEqual(ctx.exception.status, 403)
+        helper.delete_sandbox_claim.assert_not_called()
+        self.assertEqual(sandbox.claim_name, "my-claim")
+
+
 class TestSelectPodIP(unittest.TestCase):
     def test_select_pod_ip_empty(self):
         self.assertIsNone(select_pod_ip(None))

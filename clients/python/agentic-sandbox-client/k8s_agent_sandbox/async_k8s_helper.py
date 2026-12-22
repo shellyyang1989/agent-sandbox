@@ -35,6 +35,11 @@ from .constants import (
     CREATED_BY_LABEL,
     TERMINAL_CLAIM_READY_REASONS,
 )
+from .k8s_helper import (
+    DeletionSnapshot,
+    DeletionTarget,
+    object_uid,
+)
 from .models import AdditionalPodMetadata
 from .claim_adoption import is_valid_dns_subdomain
 from .exceptions import SandboxClaimFailedError, SandboxMetadataError, SandboxNotFoundError, SandboxTemplateNotFoundError, SandboxWarmPoolNotFoundError
@@ -421,7 +426,10 @@ class AsyncK8sHelper:
             finally:
                 await w.close()
 
-    async def delete_sandbox_claim(self, name: str, namespace: str, *, expected_uid: str | None = None) -> None:
+    async def delete_sandbox_claim(
+        self, name: str, namespace: str, *,
+        expected_uid: str | None = None, propagation_policy: str | None = None,
+    ) -> None:
         """Deletes a SandboxClaim, optionally requiring a matching UID."""
         # An empty or "." name would DELETE the collection URL and remove every
         # claim in the namespace.
@@ -430,10 +438,13 @@ class AsyncK8sHelper:
         await self._ensure_initialized()
 
         delete_kwargs: dict[str, Any] = {}
-        if expected_uid is not None:
-            delete_kwargs["body"] = client.V1DeleteOptions(
-                preconditions=client.V1Preconditions(uid=expected_uid)
-            )
+        if expected_uid is not None or propagation_policy is not None:
+            body_kwargs: dict[str, Any] = {}
+            if expected_uid is not None:
+                body_kwargs["preconditions"] = client.V1Preconditions(uid=expected_uid)
+            if propagation_policy is not None:
+                body_kwargs["propagation_policy"] = propagation_policy
+            delete_kwargs["body"] = client.V1DeleteOptions(**body_kwargs)
         try:
             await self.custom_objects_api.delete_namespaced_custom_object(
                 group=CLAIM_API_GROUP,
@@ -445,9 +456,11 @@ class AsyncK8sHelper:
             )
             logger.info(f"Terminated SandboxClaim: {name}")
         except client.ApiException as e:
-            if e.status != 404:
-                logger.error(f"Error terminating SandboxClaim {name}: {e}")
-                raise
+            if e.status == 404 or (e.status == 409 and expected_uid is not None):
+                logger.info(f"SandboxClaim {name} already gone or replaced: {e.status}")
+                return
+            logger.error(f"Error terminating SandboxClaim {name}: {e}")
+            raise
 
     async def patch_sandbox_operating_mode(
         self, name: str, namespace: str, mode: str, uid: str,
@@ -505,6 +518,98 @@ class AsyncK8sHelper:
             if e.status == 404:
                 return None
             raise
+
+    async def get_pod(
+        self, name: str, namespace: str,
+        _request_timeout: float | tuple[float, float] | None = None,
+    ) -> Any:
+        """Gets a Pod by name (or ``None`` if it doesn't exist)."""
+        await self._ensure_initialized()
+        try:
+            return await self.core_v1_api.read_namespaced_pod(
+                name=name, namespace=namespace, _request_timeout=_request_timeout,
+            )
+        except client.ApiException as e:
+            if e.status == 404:
+                return None
+            raise
+
+    async def _get_deletion_object(self, kind: str, name: str, namespace: str) -> Any:
+        if kind == "claim":
+            return await self.get_sandbox_claim(name, namespace)
+        if kind == "sandbox":
+            return await self.get_sandbox(name, namespace)
+        if kind == "pod":
+            return await self.get_pod(name, namespace)
+        raise ValueError(f"unknown deletion target kind: {kind}")
+
+    async def resolve_deletion_targets(self, snapshot: DeletionSnapshot, namespace: str) -> None:
+        """Pin the pre-delete UID of each target the handle does not know yet.
+
+        A 404 marks the object as already gone, authorization errors fail fast,
+        and transient errors leave the UID unknown so the wait loop retries.
+        """
+        for kind, target in snapshot.probes():
+            if target.uid is not None:
+                continue
+            try:
+                obj = await self._get_deletion_object(kind, target.name, namespace)
+            except client.ApiException as e:
+                if e.status in (401, 403):
+                    raise
+                continue
+            except Exception:
+                continue
+            if obj is None:
+                target.gone = True
+            else:
+                uid = object_uid(obj)
+                if uid is not None:
+                    target.uid = uid
+
+    async def wait_for_deletion(
+        self, snapshot: DeletionSnapshot, namespace: str, *,
+        timeout: float, poll_interval: float = 0.5,
+    ) -> None:
+        """Wait until every target is gone or replaced by a different UID."""
+        pending = snapshot.probes()
+        if not pending:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last_error: Exception | None = None
+        while True:
+            remaining: list[tuple[str, DeletionTarget]] = []
+            for kind, target in pending:
+                try:
+                    obj = await self._get_deletion_object(kind, target.name, namespace)
+                except client.ApiException as e:
+                    if e.status in (401, 403):
+                        raise
+                    last_error = e
+                    remaining.append((kind, target))
+                    continue
+                except Exception as e:
+                    last_error = e
+                    remaining.append((kind, target))
+                    continue
+                if obj is None:
+                    continue
+                uid = object_uid(obj)
+                if target.uid is not None and uid is not None and uid != target.uid:
+                    continue
+                remaining.append((kind, target))
+            if not remaining:
+                return
+            pending = remaining
+            remaining_time = deadline - loop.time()
+            if remaining_time <= 0:
+                if last_error is not None:
+                    raise TimeoutError(
+                        f"Timed out waiting for sandbox resources to be deleted: {last_error}"
+                    ) from last_error
+                raise TimeoutError("Timed out waiting for sandbox resources to be deleted")
+            await asyncio.sleep(min(poll_interval, remaining_time))
 
     async def list_sandbox_claims(
         self, namespace: str, label_selector: str | None = None

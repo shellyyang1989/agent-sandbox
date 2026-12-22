@@ -890,6 +890,31 @@ seconds, 180 by default. `AsyncSandbox` provides the same methods with `await`.
 For snapshot-backed suspension on GKE, use the
 [GKE snapshot extension](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/k8s_agent_sandbox/gke_extensions/snapshots/README.md).
 
+## Waiting for termination
+
+`terminate()` deletes the SandboxClaim and returns once the API server accepts
+the delete. Pass `wait=True` to delete the claim with foreground propagation
+and wait until the claim, its Sandbox and its Pod are all gone (or replaced by
+objects with different UIDs):
+
+```python
+sandbox.terminate(wait=True, timeout=60.0)
+```
+
+`AsyncSandbox` exposes the same keyword-only arguments with `await`. They must
+be keywords: `wait` defaults to `False` and keeps the existing background
+delete, while `timeout` defaults to 30 seconds. The wait reads the claim, its
+Sandbox and its Pod by name, so the credentials need `get` on `sandboxclaims`,
+`sandboxes` and `pods`, in addition to `delete` on `sandboxclaims`; delete-only
+permissions fail once `wait=True` is used. Thirty seconds can be shorter than
+the Pod's termination grace period, so raise `timeout` when Pods need longer.
+
+On timeout `terminate(wait=True)` raises `TimeoutError` and does not delete the
+Sandbox or Pod or force cleanup; the claim stays in the cluster. The handle
+keeps its claim and target identities, so calling `terminate(wait=True)` again
+continues waiting. Passing an invalid `timeout` (zero or negative, NaN or
+infinity) raises `ValueError` before any delete is sent.
+
 ## Testing
 
 A test script is included to verify the full lifecycle (Creation -> Execution -> File I/O -> Cleanup).

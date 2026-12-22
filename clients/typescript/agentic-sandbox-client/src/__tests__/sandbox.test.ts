@@ -16,17 +16,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ---------- hoisted mock fns ----------
 
-const { mockDeleteNamespacedCustomObject, mockGetNamespacedCustomObject } =
-  vi.hoisted(() => ({
-    mockDeleteNamespacedCustomObject: vi.fn(),
-    mockGetNamespacedCustomObject: vi.fn(),
-  }));
+const {
+  mockDeleteNamespacedCustomObject,
+  mockGetNamespacedCustomObject,
+  mockReadNamespacedPod,
+  mockMakeApiClient,
+} = vi.hoisted(() => ({
+  mockDeleteNamespacedCustomObject: vi.fn(),
+  mockGetNamespacedCustomObject: vi.fn(),
+  mockReadNamespacedPod: vi.fn(),
+  mockMakeApiClient: vi.fn(),
+}));
 
 // ---------- mock: @kubernetes/client-node ----------
 
 vi.mock("@kubernetes/client-node", () => {
   const CustomObjectsApi = vi.fn();
-  return { CustomObjectsApi };
+  const CoreV1Api = vi.fn();
+  return { CustomObjectsApi, CoreV1Api };
 });
 
 // ---------- import SUT after mocks ----------
@@ -39,7 +46,7 @@ import {
   SANDBOX_API_VERSION,
   SANDBOX_PLURAL_NAME,
 } from "../constants.js";
-import { SandboxError } from "../exceptions.js";
+import { SandboxError, SandboxTimeoutError } from "../exceptions.js";
 import type { SandboxInit } from "../sandbox.js";
 import {
   findReadyCondition,
@@ -59,7 +66,12 @@ function makeMockCustomObjectsApi() {
 }
 
 function makeMockKubeConfig() {
-  return {} as unknown as import("@kubernetes/client-node").KubeConfig;
+  mockMakeApiClient.mockReturnValue({
+    readNamespacedPod: mockReadNamespacedPod,
+  });
+  return {
+    makeApiClient: mockMakeApiClient,
+  } as unknown as import("@kubernetes/client-node").KubeConfig;
 }
 
 function makeFakeTracingManager() {
@@ -478,5 +490,456 @@ describe("readConditions / findReadyCondition", () => {
     expect(
       findReadyCondition({ status: { conditions: [{ type: "Other" }] } }),
     ).toBeUndefined();
+  });
+});
+
+describe("Sandbox.close({ waitForTermination: true })", () => {
+  const notFound = () => Object.assign(new Error("not found"), { code: 404 });
+
+  function mockTargetGets(handlers: {
+    claim?: () => Promise<unknown>;
+    sandbox?: () => Promise<unknown>;
+    pod?: () => Promise<unknown>;
+  }): void {
+    mockGetNamespacedCustomObject.mockImplementation(
+      async (args: { plural?: string }) => {
+        if (args.plural === CLAIM_PLURAL_NAME) {
+          return handlers.claim
+            ? handlers.claim()
+            : { metadata: { uid: "claim-uid" } };
+        }
+        if (args.plural === SANDBOX_PLURAL_NAME) {
+          return handlers.sandbox
+            ? handlers.sandbox()
+            : { metadata: { uid: "sandbox-uid" } };
+        }
+        throw new Error(`unexpected custom object plural: ${args.plural}`);
+      },
+    );
+    mockReadNamespacedPod.mockImplementation(
+      handlers.pod ?? (() => Promise.resolve({ metadata: { uid: "pod-uid" } })),
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("rejects an invalid timeoutMs before deleting or closing", async () => {
+    const sandbox = new Sandbox(createTestInit());
+    for (const timeoutMs of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2147483648,
+    ]) {
+      await expect(
+        sandbox.close({ waitForTermination: true, timeoutMs }),
+      ).rejects.toBeInstanceOf(SandboxError);
+    }
+    expect(mockDeleteNamespacedCustomObject).not.toHaveBeenCalled();
+    expect(mockMakeApiClient).not.toHaveBeenCalled();
+    expect(sandbox.isActive).toBe(true);
+  });
+
+  it("keeps ordinary claim deletion when waitForTermination is not true", async () => {
+    mockDeleteNamespacedCustomObject.mockResolvedValueOnce({});
+    const sandbox = new Sandbox(createTestInit());
+    await sandbox.close({ waitForTermination: false });
+    const args = mockDeleteNamespacedCustomObject.mock.calls[0][0];
+    expect(args.propagationPolicy).toBeUndefined();
+    expect(args.body).toBeUndefined();
+    expect(mockMakeApiClient).not.toHaveBeenCalled();
+    expect(mockReadNamespacedPod).not.toHaveBeenCalled();
+    expect(mockGetNamespacedCustomObject).not.toHaveBeenCalled();
+  });
+
+  it("deletes foreground with the claim UID and waits for all three objects", async () => {
+    let claimReads = 0;
+    let sandboxGone = false;
+    let podGone = false;
+    mockTargetGets({
+      claim: async () => {
+        claimReads += 1;
+        if (claimReads > 1) throw notFound();
+        return { metadata: { uid: "claim-uid" } };
+      },
+      sandbox: async () => {
+        if (sandboxGone) throw notFound();
+        return { metadata: { uid: "sandbox-uid" } };
+      },
+      pod: async () => {
+        if (podGone) throw notFound();
+        return { metadata: { uid: "pod-uid" } };
+      },
+    });
+    mockDeleteNamespacedCustomObject.mockResolvedValue({});
+    const sandbox = new Sandbox(createTestInit({ podName: "handle-pod" }));
+
+    let settled = false;
+    const closed = sandbox
+      .close({ waitForTermination: true, timeoutMs: 5000 })
+      .finally(() => {
+        settled = true;
+      });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
+    const deleteArgs = mockDeleteNamespacedCustomObject.mock.calls[0][0];
+    expect(deleteArgs.group).toBe(CLAIM_API_GROUP);
+    expect(deleteArgs.plural).toBe(CLAIM_PLURAL_NAME);
+    expect(deleteArgs.propagationPolicy).toBe("Foreground");
+    expect(deleteArgs.body).toEqual({ preconditions: { uid: "claim-uid" } });
+    expect(mockReadNamespacedPod).toHaveBeenCalledWith({
+      name: "handle-pod",
+      namespace: "default",
+    });
+    expect(mockGetNamespacedCustomObject).toHaveBeenCalledWith({
+      group: SANDBOX_API_GROUP,
+      version: SANDBOX_API_VERSION,
+      namespace: "default",
+      plural: SANDBOX_PLURAL_NAME,
+      name: "test-sandbox",
+    });
+    expect(settled).toBe(false);
+
+    sandboxGone = true;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(settled).toBe(false);
+
+    podGone = true;
+    await vi.advanceTimersByTimeAsync(500);
+    await closed;
+    expect(settled).toBe(true);
+    expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
+  });
+
+  it("treats same-name objects with a different UID as gone", async () => {
+    const reads = { claim: 0, sandbox: 0, pod: 0 };
+    mockTargetGets({
+      claim: async () => {
+        reads.claim += 1;
+        return {
+          metadata: { uid: reads.claim === 1 ? "claim-old" : "claim-new" },
+        };
+      },
+      sandbox: async () => {
+        reads.sandbox += 1;
+        return {
+          metadata: {
+            uid: reads.sandbox === 1 ? "sandbox-old" : "sandbox-new",
+          },
+        };
+      },
+      pod: async () => {
+        reads.pod += 1;
+        return { metadata: { uid: reads.pod === 1 ? "pod-old" : "pod-new" } };
+      },
+    });
+    mockDeleteNamespacedCustomObject.mockResolvedValue({});
+    const sandbox = new Sandbox(createTestInit());
+
+    const closed = sandbox.close({
+      waitForTermination: true,
+      timeoutMs: 5000,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await closed;
+    expect(reads).toEqual({ claim: 2, sandbox: 2, pod: 2 });
+    expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
+  });
+
+  it("continues waiting on Sandbox and Pod when the claim is already 404", async () => {
+    for (const deleteError of [
+      notFound(),
+      Object.assign(new Error("conflict"), { code: 409 }),
+    ]) {
+      let claimReads = 0;
+      let sandboxGone = false;
+      let podGone = false;
+      mockTargetGets({
+        claim: async () => {
+          claimReads += 1;
+          if (claimReads > 1) throw notFound();
+          return { metadata: { uid: "claim-uid" } };
+        },
+        sandbox: async () => {
+          if (sandboxGone) throw notFound();
+          return { metadata: { uid: "sandbox-uid" } };
+        },
+        pod: async () => {
+          if (podGone) throw notFound();
+          return { metadata: { uid: "pod-uid" } };
+        },
+      });
+      mockDeleteNamespacedCustomObject.mockRejectedValueOnce(deleteError);
+      let settled = false;
+      const sandbox = new Sandbox(createTestInit());
+      const closed = sandbox
+        .close({ waitForTermination: true, timeoutMs: 5000 })
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalled();
+      expect(settled).toBe(false);
+      sandboxGone = true;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(settled).toBe(false);
+      podGone = true;
+      await vi.advanceTimersByTimeAsync(500);
+      await closed;
+    }
+  });
+
+  it("fails fast on 401/403 without retrying", async () => {
+    mockTargetGets({
+      claim: async () => {
+        throw Object.assign(new Error("forbidden"), { code: 403 });
+      },
+    });
+    const sandbox = new Sandbox(createTestInit());
+    let settled = false;
+    const closed = sandbox
+      .close({ waitForTermination: true, timeoutMs: 5000 })
+      .catch((err: unknown) => {
+        settled = true;
+        return err;
+      });
+    await vi.advanceTimersByTimeAsync(0);
+    const err = await closed;
+    expect(settled).toBe(true);
+    expect(err).toBeInstanceOf(SandboxError);
+    const cause = (err as SandboxError).cause as { code?: number };
+    expect(cause.code).toBe(403);
+    expect(mockDeleteNamespacedCustomObject).not.toHaveBeenCalled();
+    expect(mockReadNamespacedPod).not.toHaveBeenCalled();
+  });
+
+  it("fails fast when a Pod read is unauthorized during the wait", async () => {
+    let claimReads = 0;
+    let sandboxReads = 0;
+    let podReads = 0;
+    mockTargetGets({
+      claim: async () => {
+        claimReads += 1;
+        if (claimReads > 1) throw notFound();
+        return { metadata: { uid: "claim-uid" } };
+      },
+      sandbox: async () => {
+        sandboxReads += 1;
+        if (sandboxReads > 1) throw notFound();
+        return { metadata: { uid: "sandbox-uid" } };
+      },
+      pod: async () => {
+        podReads += 1;
+        if (podReads === 1) return { metadata: { uid: "pod-uid" } };
+        throw Object.assign(new Error("unauthorized"), { code: 401 });
+      },
+    });
+    mockDeleteNamespacedCustomObject.mockResolvedValue({});
+    const sandbox = new Sandbox(createTestInit());
+    const closed = sandbox.close({
+      waitForTermination: true,
+      timeoutMs: 5000,
+    });
+    const rejection = expect(closed).rejects.toBeInstanceOf(SandboxError);
+    await vi.advanceTimersByTimeAsync(0);
+    const err = await closed.catch((e: unknown) => e);
+    await rejection;
+    expect(((err as SandboxError).cause as { code?: number }).code).toBe(401);
+    expect(podReads).toBe(2);
+  });
+
+  it("retries transient errors until the targets are gone", async () => {
+    let claimReads = 0;
+    let sandboxReads = 0;
+    let podReads = 0;
+    mockTargetGets({
+      claim: async () => {
+        claimReads += 1;
+        if (claimReads > 1) throw notFound();
+        return { metadata: { uid: "claim-uid" } };
+      },
+      sandbox: async () => {
+        sandboxReads += 1;
+        if (sandboxReads === 1) return { metadata: { uid: "sandbox-uid" } };
+        if (sandboxReads < 4) {
+          throw Object.assign(new Error("unavailable"), { code: 503 });
+        }
+        throw notFound();
+      },
+      pod: async () => {
+        podReads += 1;
+        if (podReads === 1) return { metadata: { uid: "pod-uid" } };
+        throw notFound();
+      },
+    });
+    mockDeleteNamespacedCustomObject.mockResolvedValue({});
+    const sandbox = new Sandbox(createTestInit());
+    const closed = sandbox.close({
+      waitForTermination: true,
+      timeoutMs: 5000,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(500);
+    await closed;
+    expect(sandboxReads).toBe(4);
+    expect(podReads).toBe(2);
+    expect(claimReads).toBe(2);
+  });
+
+  it("throws SandboxTimeoutError when transient errors exhaust the budget", async () => {
+    mockTargetGets({
+      sandbox: async () => {
+        throw Object.assign(new Error("unavailable"), { code: 503 });
+      },
+    });
+    const sandbox = new Sandbox(createTestInit());
+    const closed = sandbox.close({
+      waitForTermination: true,
+      timeoutMs: 1000,
+    });
+    const assertion =
+      expect(closed).rejects.toBeInstanceOf(SandboxTimeoutError);
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
+  });
+
+  it("defaults the wait budget to 30000ms", async () => {
+    mockTargetGets({});
+    mockDeleteNamespacedCustomObject.mockResolvedValue({});
+    const sandbox = new Sandbox(createTestInit());
+    let settled = false;
+    const closed = sandbox
+      .close({ waitForTermination: true })
+      .catch((err: unknown) => err)
+      .finally(() => {
+        settled = true;
+      });
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(settled).toBe(false);
+    const assertion =
+      expect(closed).resolves.toBeInstanceOf(SandboxTimeoutError);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await assertion;
+  });
+
+  it("timeout leaves the handle retryable and a second close continues", async () => {
+    let targetsGone = false;
+    mockTargetGets({
+      claim: async () => {
+        if (targetsGone) throw notFound();
+        return { metadata: { uid: "claim-uid" } };
+      },
+      sandbox: async () => {
+        if (targetsGone) throw notFound();
+        return { metadata: { uid: "sandbox-uid" } };
+      },
+      pod: async () => {
+        if (targetsGone) throw notFound();
+        return { metadata: { uid: "pod-uid" } };
+      },
+    });
+    mockDeleteNamespacedCustomObject.mockResolvedValue({});
+    const sandbox = new Sandbox(createTestInit({ podName: "handle-pod" }));
+    const first = sandbox.close({
+      waitForTermination: true,
+      timeoutMs: 100,
+    });
+    const firstAssertion =
+      expect(first).rejects.toBeInstanceOf(SandboxTimeoutError);
+    await vi.advanceTimersByTimeAsync(100);
+    await firstAssertion;
+    expect(sandbox.isActive).toBe(false);
+
+    targetsGone = true;
+    const second = sandbox.close({
+      waitForTermination: true,
+      timeoutMs: 5000,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await second;
+
+    expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledTimes(2);
+    for (const call of mockDeleteNamespacedCustomObject.mock.calls) {
+      expect(call[0].propagationPolicy).toBe("Foreground");
+      expect(call[0].body).toEqual({ preconditions: { uid: "claim-uid" } });
+    }
+    expect(mockReadNamespacedPod).toHaveBeenCalledWith({
+      name: "handle-pod",
+      namespace: "default",
+    });
+  });
+
+  it("caches a successful close so repeated calls are idempotent", async () => {
+    let claimReads = 0;
+    let sandboxReads = 0;
+    let podReads = 0;
+    mockTargetGets({
+      claim: async () => {
+        claimReads += 1;
+        if (claimReads > 1) throw notFound();
+        return { metadata: { uid: "claim-uid" } };
+      },
+      sandbox: async () => {
+        sandboxReads += 1;
+        if (sandboxReads > 1) throw notFound();
+        return { metadata: { uid: "sandbox-uid" } };
+      },
+      pod: async () => {
+        podReads += 1;
+        if (podReads > 1) throw notFound();
+        return { metadata: { uid: "pod-uid" } };
+      },
+    });
+    mockDeleteNamespacedCustomObject.mockResolvedValue({});
+    const sandbox = new Sandbox(createTestInit());
+    const first = sandbox.close({
+      waitForTermination: true,
+      timeoutMs: 5000,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await first;
+
+    await sandbox.close();
+    await sandbox.close({ waitForTermination: true, timeoutMs: 5000 });
+    expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
+    expect(claimReads).toBe(2);
+    expect(sandboxReads).toBe(2);
+    expect(podReads).toBe(2);
+  });
+
+  it("rejects a delete failure without waiting and allows retry", async () => {
+    let claimReads = 0;
+    mockTargetGets({
+      claim: async () => {
+        claimReads += 1;
+        return { metadata: { uid: "claim-uid" } };
+      },
+      sandbox: async () => ({ metadata: { uid: "sandbox-uid" } }),
+      pod: async () => ({ metadata: { uid: "pod-uid" } }),
+    });
+    mockDeleteNamespacedCustomObject.mockRejectedValueOnce(
+      Object.assign(new Error("boom"), { code: 500 }),
+    );
+    const sandbox = new Sandbox(createTestInit());
+    const closed = sandbox.close({
+      waitForTermination: true,
+      timeoutMs: 5000,
+    });
+    const assertion = expect(closed).rejects.toBeInstanceOf(SandboxError);
+    await vi.advanceTimersByTimeAsync(0);
+    await assertion;
+    expect(claimReads).toBe(1);
+    expect(mockReadNamespacedPod).toHaveBeenCalledTimes(1);
   });
 });

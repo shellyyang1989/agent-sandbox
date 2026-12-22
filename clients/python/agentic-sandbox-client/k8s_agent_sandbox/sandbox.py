@@ -29,7 +29,12 @@ from .models import (
     SandboxMetadata,
     SandboxTracerConfig,
 )
-from .k8s_helper import K8sHelper
+from .k8s_helper import (
+    DeletionSnapshot,
+    DeletionTarget,
+    K8sHelper,
+    validate_termination_timeout,
+)
 from .connector import SandboxConnector
 from .constants import POD_NAME_ANNOTATION
 from .exceptions import SandboxError, SandboxNotFoundError
@@ -102,6 +107,7 @@ class Sandbox:
         self._is_closed = False
         self._pod_name: str | None = None
         self._sandbox_name_hash: str | None = None
+        self._termination_targets: DeletionSnapshot | None = None
         
     def suspend(self, *, timeout: int = 180) -> None:
         """Suspend the Sandbox and wait for the controller to report `Suspended`.
@@ -326,7 +332,17 @@ class Sandbox:
         self._is_closed = True
         logger.info(f"Connection to sandbox claim '{self.claim_name}' has been closed.")
     
-    def terminate(self) -> None:
+    def _pod_name_before_close(self) -> str:
+        if self._pod_name is not None:
+            return self._pod_name
+        try:
+            return self.get_pod_name()
+        except Exception as exc:
+            if getattr(exc, "status", None) in (401, 403):
+                raise
+            return self.sandbox_id
+
+    def terminate(self, *, wait: bool = False, timeout: float = 30.0) -> None:
         """
         Permanent deletion of all server side infrastructure and client side connection.
 
@@ -334,7 +350,20 @@ class Sandbox:
         cleared so later calls are a local no-op and do not issue another DELETE.
         If the claim is already gone remotely, ``delete_sandbox_claim`` treats a
         404 as success rather than raising.
+
+        With ``wait=True`` the claim is deleted with foreground propagation and
+        this call waits until the claim, its Sandbox and its Pod are gone (or
+        replaced by objects with different UIDs), bounded by ``timeout`` seconds.
         """
+        snapshot = self._termination_targets
+        pod_name = self.sandbox_id
+        if wait:
+            timeout = validate_termination_timeout(timeout)
+            if snapshot is None:
+                pod_name = self._pod_name_before_close()
+            elif snapshot.pod is not None:
+                pod_name = snapshot.pod.name
+
         # Close the client side connection and trace manager lifecycle
         self.close_connection()
 
@@ -342,7 +371,26 @@ class Sandbox:
             # Already deleted (or never successfully created a claim).
             return
 
-        self.k8s_helper.delete_sandbox_claim(self.claim_name, self.namespace)
+        if not wait:
+            self.k8s_helper.delete_sandbox_claim(self.claim_name, self.namespace)
+        else:
+            if snapshot is None:
+                snapshot = DeletionSnapshot(
+                    claim=DeletionTarget(name=self.claim_name),
+                    sandbox=DeletionTarget(name=self.sandbox_id),
+                    pod=DeletionTarget(name=pod_name),
+                )
+            self._termination_targets = snapshot
+            self.k8s_helper.resolve_deletion_targets(snapshot, self.namespace)
+            if not snapshot.claim.gone:
+                self.k8s_helper.delete_sandbox_claim(
+                    self.claim_name, self.namespace,
+                    expected_uid=snapshot.claim.uid,
+                    propagation_policy="Foreground",
+                )
+            self.k8s_helper.wait_for_deletion(
+                snapshot, self.namespace, timeout=timeout,
+            )
 
         # The client stops tracking the handle here because its claim is gone. Call
         # _on_terminated before clearing claim_name, because that name is the client's key.
@@ -353,3 +401,4 @@ class Sandbox:
 
         # Clear only after success so a failed delete can be retried.
         self.claim_name = None
+        self._termination_targets = None

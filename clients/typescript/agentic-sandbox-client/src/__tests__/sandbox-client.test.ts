@@ -58,7 +58,12 @@ vi.mock("@kubernetes/client-node", () => {
     return { watch: mockWatchFn };
   });
 
-  return { KubeConfig: MockKubeConfig, CustomObjectsApi, Watch };
+  return {
+    KubeConfig: MockKubeConfig,
+    CoreV1Api: vi.fn(),
+    CustomObjectsApi,
+    Watch,
+  };
 });
 
 // ---------- import SUT after mocks ----------
@@ -2055,6 +2060,8 @@ describe("SandboxClient (registry)", () => {
       expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
       const args = mockDeleteNamespacedCustomObject.mock.calls[0][0];
       expect(args.name).toBe("untracked-claim");
+      expect(args.propagationPolicy).toBeUndefined();
+      expect(args.body).toBeUndefined();
     });
 
     it.each([

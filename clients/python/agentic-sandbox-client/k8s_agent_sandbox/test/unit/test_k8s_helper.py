@@ -479,6 +479,169 @@ class TestK8sHelperDeleteSandboxClaim(unittest.TestCase):
         self.assertEqual(mock_api.delete_namespaced_custom_object.call_args.kwargs["_request_timeout"], 30)
 
 
+class TestK8sHelperTerminationWait(unittest.TestCase):
+    """Deletion target reads and the wait loop for Claim, Sandbox and Pod."""
+
+    def _helper(self):
+        helper = K8sHelper(api_client=MagicMock())
+        helper.custom_objects_api = MagicMock()
+        helper.core_v1_api = MagicMock()
+        return helper
+
+    def _snapshot(self):
+        from k8s_agent_sandbox.k8s_helper import (
+            DeletionSnapshot,
+            DeletionTarget,
+        )
+        return DeletionSnapshot(
+            claim=DeletionTarget(name="claim"),
+            sandbox=DeletionTarget(name="sb"),
+            pod=DeletionTarget(name="pod"),
+        )
+
+    def test_delete_foreground_serializes_propagation_and_uid(self):
+        helper = self._helper()
+        helper.delete_sandbox_claim(
+            "claim", "ns", expected_uid="uid-1", propagation_policy="Foreground",
+        )
+        kwargs = helper.custom_objects_api.delete_namespaced_custom_object.call_args.kwargs
+        body = kwargs["body"]
+        self.assertEqual(body.propagation_policy, "Foreground")
+        self.assertEqual(body.preconditions.uid, "uid-1")
+
+    def test_delete_conflict_with_expected_uid_is_ignored(self):
+        helper = self._helper()
+        helper.custom_objects_api.delete_namespaced_custom_object.side_effect = (
+            client.ApiException(status=409)
+        )
+        helper.delete_sandbox_claim(
+            "claim", "ns", expected_uid="uid-1", propagation_policy="Foreground",
+        )
+
+    def test_get_pod_reads_by_name_and_maps_404(self):
+        helper = self._helper()
+        pod = {"metadata": {"name": "pod", "uid": "pod-uid"}}
+        helper.core_v1_api.read_namespaced_pod.return_value = pod
+        self.assertEqual(helper.get_pod("pod", "ns"), pod)
+        helper.core_v1_api.read_namespaced_pod.assert_called_once_with(
+            name="pod", namespace="ns", _request_timeout=None,
+        )
+        helper.core_v1_api.read_namespaced_pod.side_effect = client.ApiException(status=404)
+        self.assertIsNone(helper.get_pod("pod", "ns"))
+        helper.core_v1_api.read_namespaced_pod.side_effect = client.ApiException(status=403)
+        with self.assertRaises(client.ApiException):
+            helper.get_pod("pod", "ns")
+
+    def test_resolve_fills_uids_marks_gone_and_ignores_transient(self):
+        helper = self._helper()
+        snapshot = self._snapshot()
+        helper.get_sandbox_claim = MagicMock(return_value={"metadata": {"uid": "claim-uid"}})
+        helper.get_sandbox = MagicMock(side_effect=client.ApiException(status=503))
+        helper.get_pod = MagicMock(return_value=None)
+        helper.resolve_deletion_targets(snapshot, "ns")
+        self.assertEqual(snapshot.claim.uid, "claim-uid")
+        self.assertIsNone(snapshot.sandbox.uid)
+        self.assertFalse(snapshot.sandbox.gone)
+        self.assertTrue(snapshot.pod.gone)
+
+    def test_resolve_403_fails_fast(self):
+        helper = self._helper()
+        snapshot = self._snapshot()
+        helper.get_sandbox_claim = MagicMock(side_effect=client.ApiException(status=403))
+        with self.assertRaises(client.ApiException) as ctx:
+            helper.resolve_deletion_targets(snapshot, "ns")
+        self.assertEqual(ctx.exception.status, 403)
+
+    def test_wait_blocks_until_claim_sandbox_and_pod_are_gone(self):
+        helper = self._helper()
+        snapshot = self._snapshot()
+        snapshot.claim.uid = "claim-uid"
+        snapshot.sandbox.uid = "sb-uid"
+        snapshot.pod.uid = "pod-uid"
+        sandbox_calls = {"n": 0}
+        pod_calls = {"n": 0}
+
+        def get_sandbox(name, ns):
+            sandbox_calls["n"] += 1
+            if sandbox_calls["n"] < 3:
+                return {"metadata": {"uid": "sb-uid"}}
+            return None
+
+        def get_pod(name, ns):
+            pod_calls["n"] += 1
+            if pod_calls["n"] < 2:
+                return {"metadata": {"uid": "pod-uid"}}
+            return None
+
+        helper.get_sandbox_claim = MagicMock(return_value=None)
+        helper.get_sandbox = MagicMock(side_effect=get_sandbox)
+        helper.get_pod = MagicMock(side_effect=get_pod)
+        helper.wait_for_deletion(snapshot, "ns", timeout=2, poll_interval=0.001)
+        self.assertGreaterEqual(sandbox_calls["n"], 3)
+        self.assertGreaterEqual(pod_calls["n"], 2)
+        helper.custom_objects_api.list_namespaced_custom_object.assert_not_called()
+        helper.core_v1_api.list_namespaced_pod.assert_not_called()
+        helper.core_v1_api.delete_namespaced_pod.assert_not_called()
+        helper.custom_objects_api.delete_namespaced_custom_object.assert_not_called()
+
+    def test_wait_treats_same_name_different_uid_as_gone(self):
+        helper = self._helper()
+        snapshot = self._snapshot()
+        snapshot.claim.uid = "old"
+        snapshot.sandbox.uid = "old"
+        snapshot.pod.uid = "old"
+        helper.get_sandbox_claim = MagicMock(return_value={"metadata": {"uid": "new"}})
+        helper.get_sandbox = MagicMock(return_value={"metadata": {"uid": "new"}})
+        helper.get_pod = MagicMock(return_value={"metadata": {"uid": "new"}})
+        helper.wait_for_deletion(snapshot, "ns", timeout=2, poll_interval=0.001)
+        self.assertEqual(helper.get_sandbox.call_count, 1)
+
+    def test_wait_403_fails_fast(self):
+        helper = self._helper()
+        snapshot = self._snapshot()
+        helper.get_sandbox_claim = MagicMock(return_value=None)
+        helper.get_sandbox = MagicMock(side_effect=client.ApiException(status=403))
+        helper.get_pod = MagicMock(return_value=None)
+        with patch("k8s_agent_sandbox.k8s_helper.time.sleep") as mock_sleep:
+            with self.assertRaises(client.ApiException) as ctx:
+                helper.wait_for_deletion(snapshot, "ns", timeout=5, poll_interval=0.001)
+        self.assertEqual(ctx.exception.status, 403)
+        mock_sleep.assert_not_called()
+
+    def test_wait_retries_transient_errors_then_succeeds(self):
+        helper = self._helper()
+        snapshot = self._snapshot()
+        helper.get_sandbox_claim = MagicMock(return_value=None)
+        helper.get_sandbox = MagicMock(side_effect=[
+            client.ApiException(status=503),
+            client.ApiException(status=503),
+            None,
+        ])
+        helper.get_pod = MagicMock(return_value=None)
+        helper.wait_for_deletion(snapshot, "ns", timeout=2, poll_interval=0.001)
+        self.assertEqual(helper.get_sandbox.call_count, 3)
+
+    def test_wait_transient_exhausted_raises_timeout_with_last_error(self):
+        helper = self._helper()
+        snapshot = self._snapshot()
+        helper.get_sandbox_claim = MagicMock(return_value=None)
+        helper.get_sandbox = MagicMock(side_effect=client.ApiException(status=503))
+        helper.get_pod = MagicMock(return_value=None)
+        with self.assertRaises(TimeoutError) as ctx:
+            helper.wait_for_deletion(snapshot, "ns", timeout=0.03, poll_interval=0.005)
+        self.assertIsInstance(ctx.exception.__cause__, client.ApiException)
+        self.assertEqual(ctx.exception.__cause__.status, 503)
+
+    def test_wait_timeout_when_object_remains(self):
+        helper = self._helper()
+        snapshot = self._snapshot()
+        helper.get_sandbox_claim = MagicMock(return_value={"metadata": {"uid": "claim-uid"}})
+        helper.get_sandbox = MagicMock(return_value=None)
+        helper.get_pod = MagicMock(return_value=None)
+        with self.assertRaises(TimeoutError):
+            helper.wait_for_deletion(snapshot, "ns", timeout=0.03, poll_interval=0.005)
+
+
 @patch("k8s_agent_sandbox.k8s_helper.client.CoreV1Api")
 @patch("k8s_agent_sandbox.k8s_helper.client.CustomObjectsApi")
 @patch("k8s_agent_sandbox.k8s_helper.config")

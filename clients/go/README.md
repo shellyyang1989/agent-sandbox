@@ -484,9 +484,17 @@ This is useful for suspending a session (e.g., between user requests in a
 web service) while keeping the sandbox warm. `Close()` deletes the claim;
 `Disconnect(ctx)` preserves it.
 
-Set `Options.WaitForTermination` to make `Close()` return only after the claim
-is gone. Foreground deletion holds the claim only for dependents the garbage
-collector has already seen, so this does not promise the Pod has stopped.
+Set `Options.WaitForTermination` to make `Close()` delete the SandboxClaim with
+foreground propagation and return only after the claim, its Sandbox and its Pod
+are gone (or replaced by objects with different UIDs). The wait shares
+`CleanupTimeout` (default 30s), which may be shorter than the Pod's termination
+grace period; raise it when Pods need longer to stop. Cancelling the `ctx`
+passed to `Close()` stops the wait. The wait needs `get` on `sandboxclaims`,
+`sandboxes` and `pods`, plus `delete` on `sandboxclaims`. On timeout `Close()`
+returns an error wrapping `ErrTimeout`, leaves the claim in place and keeps the
+handle retryable: call `Close(ctx)` again to continue waiting. `Client.DeleteSandbox`
+and `Client.DeleteAll` wait for claims this client tracks; deleting an untracked
+claim directly through the client does not wait.
 
 ## Suspend and Resume
 

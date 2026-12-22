@@ -79,9 +79,11 @@ func testClaimUID(name string) types.UID { return types.UID("uid-" + name) }
 func newTestSandbox(opts Options) (*Sandbox, *fakeagents.Clientset, *fakeextensions.Clientset) {
 	agentsCS := fakeagents.NewClientset()
 	extensionsCS := fakeextensions.NewClientset()
+	kubeCS := fakekube.NewClientset()
 	opts.K8sHelper = &K8sHelper{
 		AgentsClient:     agentsCS.AgentsV1beta1(),
 		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
+		CoreClient:       kubeCS.CoreV1(),
 		Log:              opts.Logger,
 	}
 
@@ -3664,6 +3666,416 @@ func TestClose_WaitForTermination_DuringOpen(t *testing.T) {
 	}
 	if err := <-openErr; err == nil {
 		t.Error("expected the interrupted Open to fail")
+	}
+	requireForegroundDeletes(t, deletes())
+}
+
+// ---------------------------------------------------------------------------
+// Wait-for-deletion tests (Claim, Sandbox and Pod)
+// ---------------------------------------------------------------------------
+
+func newWaitingSandboxWithCore() (*Sandbox, *fakeagents.Clientset, *fakeextensions.Clientset, *fakekube.Clientset) {
+	opts := defaultTestOpts()
+	opts.WaitForTermination = true
+	opts.CleanupTimeout = 5 * time.Second
+	c, agentsCS, extensionsCS := newTestSandbox(opts)
+	kubeCS := fakekube.NewClientset()
+	c.k8s.CoreClient = kubeCS.CoreV1()
+	return c, agentsCS, extensionsCS, kubeCS
+}
+
+func openWaitingSandbox(t *testing.T, sb *sandboxv1beta1.Sandbox) (*Sandbox, *fakeagents.Clientset, *fakeextensions.Clientset, *fakekube.Clientset) {
+	t.Helper()
+	c, agentsCS, extensionsCS, kubeCS := newWaitingSandboxWithCore()
+	setupWatchWithReactor(agentsCS, extensionsCS, sb)
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	return c, agentsCS, extensionsCS, kubeCS
+}
+
+func sandboxGoneAfter(agentsCS *fakeagents.Clientset, uid types.UID, gone *atomic.Bool) {
+	agentsCS.PrependReactor("get", "sandboxes", func(action ktesting.Action) (bool, runtime.Object, error) {
+		ga := action.(ktesting.GetAction)
+		if gone.Load() {
+			return true, nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "sandboxes"}, ga.GetName())
+		}
+		return true, &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: uid}}, nil
+	})
+}
+
+func podGoneAfter(kubeCS *fakekube.Clientset, uid types.UID, gone *atomic.Bool) {
+	kubeCS.PrependReactor("get", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		ga := action.(ktesting.GetAction)
+		if gone.Load() {
+			return true, nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "pods"}, ga.GetName())
+		}
+		return true, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: uid}}, nil
+	})
+}
+
+func TestClose_DefaultDoesNotProbeDependents(t *testing.T) {
+	opts := defaultTestOpts()
+	c, agentsCS, extensionsCS := newTestSandbox(opts)
+	kubeCS := fakekube.NewClientset()
+	c.k8s.CoreClient = kubeCS.CoreV1()
+	sb := readySandbox("sb")
+	sb.UID = "sb-uid"
+	sb.Annotations[PodNameAnnotation] = "sb-pod"
+	setupWatchWithReactor(agentsCS, extensionsCS, sb)
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	var sandboxGets, podGets, podLists, podDeletes atomic.Int32
+	agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		sandboxGets.Add(1)
+		return false, nil, nil
+	})
+	kubeCS.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podGets.Add(1)
+		return false, nil, nil
+	})
+	kubeCS.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podLists.Add(1)
+		return false, nil, nil
+	})
+	kubeCS.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podDeletes.Add(1)
+		return false, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	if sandboxGets.Load() != 0 || podGets.Load() != 0 || podLists.Load() != 0 || podDeletes.Load() != 0 {
+		t.Errorf("default Close probed dependents: sandboxGets=%d podGets=%d podLists=%d podDeletes=%d",
+			sandboxGets.Load(), podGets.Load(), podLists.Load(), podDeletes.Load())
+	}
+	got := deletes()
+	if len(got) != 1 {
+		t.Fatalf("claim deletes = %d, want 1", len(got))
+	}
+	if got[0].opts.PropagationPolicy != nil || got[0].opts.Preconditions != nil {
+		t.Errorf("default delete options = %+v, want empty", got[0].opts)
+	}
+}
+
+func TestClose_WaitForTermination_WaitsForSandboxAndPod(t *testing.T) {
+	sb := readySandbox("sb")
+	sb.UID = "sb-uid"
+	sb.Annotations[PodNameAnnotation] = "sb-pod"
+	c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+
+	var claimGone, sandboxGone, podGone atomic.Bool
+	claimGoneAfter(extensionsCS, &claimGone)
+	sandboxGoneAfter(agentsCS, "sb-uid", &sandboxGone)
+	podGoneAfter(kubeCS, "pod-uid", &podGone)
+	var podLists, podDeletes, sandboxDeletes atomic.Int32
+	kubeCS.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podLists.Add(1)
+		return false, nil, nil
+	})
+	kubeCS.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podDeletes.Add(1)
+		return false, nil, nil
+	})
+	agentsCS.PrependReactor("delete", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		sandboxDeletes.Add(1)
+		return false, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+
+	claimGone.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- c.Close(context.Background()) }()
+
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Close returned while Sandbox and Pod still exist: %v", err)
+	default:
+	}
+
+	sandboxGone.Store(true)
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Close returned while Pod still exists: %v", err)
+	default:
+	}
+
+	podGone.Store(true)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close() error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after Claim, Sandbox and Pod were gone")
+	}
+	if c.ClaimName() != "" || c.SandboxName() != "" || c.PodName() != "" {
+		t.Errorf("identity not cleared: claim=%q sandbox=%q pod=%q", c.ClaimName(), c.SandboxName(), c.PodName())
+	}
+	requireForegroundDeletes(t, deletes())
+	if podLists.Load() != 0 {
+		t.Error("wait listed pods instead of GET by name")
+	}
+	if podDeletes.Load() != 0 || sandboxDeletes.Load() != 0 {
+		t.Errorf("wait issued dependent deletes: pods=%d sandboxes=%d", podDeletes.Load(), sandboxDeletes.Load())
+	}
+}
+
+func TestClose_WaitForTermination_SameNameDifferentUIDIsGone(t *testing.T) {
+	sb := readySandbox("sb")
+	sb.UID = "sb-old"
+	sb.Annotations[PodNameAnnotation] = "sb-pod"
+	c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+	claimName := c.ClaimName()
+
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		ga := action.(ktesting.GetAction)
+		return true, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: "claim-new"}}, nil
+	})
+	agentsCS.PrependReactor("get", "sandboxes", func(action ktesting.Action) (bool, runtime.Object, error) {
+		ga := action.(ktesting.GetAction)
+		return true, &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: "sb-new"}}, nil
+	})
+	var podGets atomic.Int32
+	kubeCS.PrependReactor("get", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		ga := action.(ktesting.GetAction)
+		uid := types.UID("pod-old")
+		if podGets.Add(1) > 1 {
+			uid = "pod-new"
+		}
+		return true, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: uid}}, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+
+	start := time.Now()
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Errorf("Close waited on same-name replacements: %v", time.Since(start))
+	}
+	if deletes := deletes(); len(deletes) != 1 || deletes[0].name != claimName {
+		t.Fatalf("unexpected claim deletes: %+v", deletes)
+	}
+	requireForegroundDeletes(t, deletes())
+}
+
+func TestClose_WaitForTermination_Delete404OrConflictStillChecksDependents(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		deleteErr error
+	}{
+		{"NotFound", k8serrors.NewNotFound(schema.GroupResource{Resource: "sandboxclaims"}, "sb")},
+		{"Conflict", k8serrors.NewConflict(schema.GroupResource{Resource: "sandboxclaims"}, "sb", errors.New("uid mismatch"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := readySandbox("sb")
+			sb.UID = "sb-uid"
+			sb.Annotations[PodNameAnnotation] = "sb-pod"
+			c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+
+			var claimGone, sandboxGone, podGone atomic.Bool
+			claimGoneAfter(extensionsCS, &claimGone)
+			sandboxGoneAfter(agentsCS, "sb-uid", &sandboxGone)
+			podGoneAfter(kubeCS, "pod-uid", &podGone)
+			extensionsCS.PrependReactor("delete", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.deleteErr
+			})
+
+			claimGone.Store(true)
+			go func() {
+				time.Sleep(250 * time.Millisecond)
+				podGone.Store(true)
+				sandboxGone.Store(true)
+			}()
+			start := time.Now()
+			if err := c.Close(context.Background()); err != nil {
+				t.Fatalf("Close() error: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed < 200*time.Millisecond {
+				t.Errorf("Close returned before dependents were gone: %v", elapsed)
+			}
+			if c.ClaimName() != "" {
+				t.Errorf("claim identity not cleared: %q", c.ClaimName())
+			}
+		})
+	}
+}
+
+func TestClose_WaitForTermination_ForbiddenAndUnauthorizedFailFast(t *testing.T) {
+	forbidden := k8serrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "sb-pod", errors.New("denied"))
+	unauthorized := k8serrors.NewUnauthorized("no")
+	t.Run("PodForbiddenBeforeDelete", func(t *testing.T) {
+		sb := readySandbox("sb")
+		sb.UID = "sb-uid"
+		sb.Annotations[PodNameAnnotation] = "sb-pod"
+		c, _, _, kubeCS := openWaitingSandbox(t, sb)
+		kubeCS.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, forbidden
+		})
+		start := time.Now()
+		err := c.Close(context.Background())
+		if !k8serrors.IsForbidden(err) {
+			t.Fatalf("expected Forbidden, got %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Errorf("Close did not fail fast: %v", time.Since(start))
+		}
+	})
+	t.Run("SandboxForbiddenDuringWait", func(t *testing.T) {
+		sb := readySandbox("sb")
+		sb.UID = "sb-uid"
+		sb.Annotations[PodNameAnnotation] = "sb-pod"
+		c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+		var claimGone, podGone atomic.Bool
+		claimGone.Store(true)
+		podGone.Store(true)
+		claimGoneAfter(extensionsCS, &claimGone)
+		podGoneAfter(kubeCS, "pod-uid", &podGone)
+		agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, forbidden
+		})
+		start := time.Now()
+		err := c.Close(context.Background())
+		if !k8serrors.IsForbidden(err) {
+			t.Fatalf("expected Forbidden, got %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Errorf("Close did not fail fast: %v", time.Since(start))
+		}
+	})
+	t.Run("PodUnauthorizedDuringWait", func(t *testing.T) {
+		sb := readySandbox("sb")
+		sb.UID = "sb-uid"
+		sb.Annotations[PodNameAnnotation] = "sb-pod"
+		c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+		var claimGone, sandboxGone atomic.Bool
+		claimGone.Store(true)
+		sandboxGone.Store(true)
+		claimGoneAfter(extensionsCS, &claimGone)
+		sandboxGoneAfter(agentsCS, "sb-uid", &sandboxGone)
+		var podGets atomic.Int32
+		kubeCS.PrependReactor("get", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if podGets.Add(1) == 1 {
+				ga := action.(ktesting.GetAction)
+				return true, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: "pod-old"}}, nil
+			}
+			return true, nil, unauthorized
+		})
+		start := time.Now()
+		err := c.Close(context.Background())
+		if !k8serrors.IsUnauthorized(err) {
+			t.Fatalf("expected Unauthorized, got %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Errorf("Close did not fail fast: %v", time.Since(start))
+		}
+	})
+}
+
+func TestClose_WaitForTermination_TransientErrorsRetry(t *testing.T) {
+	t.Run("Sandbox", func(t *testing.T) {
+		sb := readySandbox("sb")
+		sb.UID = "sb-uid"
+		sb.Annotations[PodNameAnnotation] = "sb-pod"
+		c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+		var claimGone, podGone atomic.Bool
+		claimGone.Store(true)
+		podGone.Store(true)
+		claimGoneAfter(extensionsCS, &claimGone)
+		podGoneAfter(kubeCS, "pod-uid", &podGone)
+		var gets atomic.Int32
+		agentsCS.PrependReactor("get", "sandboxes", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if gets.Add(1) < 2 {
+				return true, nil, k8serrors.NewServiceUnavailable("busy")
+			}
+			ga := action.(ktesting.GetAction)
+			return true, nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "sandboxes"}, ga.GetName())
+		})
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatalf("Close() error: %v", err)
+		}
+	})
+	t.Run("Pod", func(t *testing.T) {
+		sb := readySandbox("sb")
+		sb.UID = "sb-uid"
+		sb.Annotations[PodNameAnnotation] = "sb-pod"
+		c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+		var claimGone, sandboxGone atomic.Bool
+		claimGone.Store(true)
+		sandboxGone.Store(true)
+		claimGoneAfter(extensionsCS, &claimGone)
+		sandboxGoneAfter(agentsCS, "sb-uid", &sandboxGone)
+		var gets atomic.Int32
+		kubeCS.PrependReactor("get", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if gets.Add(1) < 3 {
+				return true, nil, k8serrors.NewServiceUnavailable("busy")
+			}
+			ga := action.(ktesting.GetAction)
+			return true, nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "pods"}, ga.GetName())
+		})
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatalf("Close() error: %v", err)
+		}
+	})
+}
+
+func TestClose_WaitForTermination_TransientExhaustedReportsTimeout(t *testing.T) {
+	sb := readySandbox("sb")
+	sb.UID = "sb-uid"
+	sb.Annotations[PodNameAnnotation] = "sb-pod"
+	c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+	c.opts.CleanupTimeout = 200 * time.Millisecond
+	var claimGone, podGone atomic.Bool
+	claimGone.Store(true)
+	podGone.Store(true)
+	claimGoneAfter(extensionsCS, &claimGone)
+	podGoneAfter(kubeCS, "pod-uid", &podGone)
+	agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewServiceUnavailable("busy")
+	})
+	err := c.Close(context.Background())
+	if !errors.Is(err, ErrTimeout) || !k8serrors.IsServiceUnavailable(err) {
+		t.Fatalf("expected ErrTimeout wrapping ServiceUnavailable, got: %v", err)
+	}
+}
+
+func TestClose_WaitForTermination_RetryAfterTimeoutContinues(t *testing.T) {
+	sb := readySandbox("sb")
+	sb.UID = "sb-uid"
+	sb.Annotations[PodNameAnnotation] = "sb-pod"
+	c, agentsCS, extensionsCS, kubeCS := openWaitingSandbox(t, sb)
+	claimName := c.ClaimName()
+	var claimGone, sandboxGone, podGone atomic.Bool
+	claimGoneAfter(extensionsCS, &claimGone)
+	sandboxGoneAfter(agentsCS, "sb-uid", &sandboxGone)
+	podGoneAfter(kubeCS, "pod-uid", &podGone)
+	deletes := recordClaimDeletes(extensionsCS)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.Close(ctx); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("first Close: expected ErrTimeout, got %v", err)
+	}
+	if c.ClaimName() != claimName {
+		t.Fatalf("claim identity dropped after timeout: got %q want %q", c.ClaimName(), claimName)
+	}
+
+	claimGone.Store(true)
+	sandboxGone.Store(true)
+	podGone.Store(true)
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatalf("retried Close() error: %v", err)
+	}
+	if c.ClaimName() != "" {
+		t.Errorf("claim identity not cleared after retry: %q", c.ClaimName())
+	}
+	if got := len(deletes()); got != 2 {
+		t.Fatalf("claim deletes = %d, want 2", got)
 	}
 	requireForegroundDeletes(t, deletes())
 }

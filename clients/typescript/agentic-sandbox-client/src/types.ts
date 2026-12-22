@@ -287,6 +287,21 @@ export interface DeleteOptions extends RuntimeCallOptions {
   recursive?: boolean;
 }
 
+/** Options for `Sandbox.close()`. */
+export interface CloseOptions {
+  /**
+   * Delete the SandboxClaim with foreground propagation and wait until the
+   * claim, its Sandbox and its Pod are gone or replaced by objects with
+   * different UIDs. Default: false.
+   */
+  waitForTermination?: boolean;
+  /**
+   * Total wait budget in milliseconds when `waitForTermination` is true.
+   * Must be a positive integer <= 2147483647. Default: 30000.
+   */
+  timeoutMs?: number;
+}
+
 export interface MkdirOptions extends RuntimeCallOptions {
   /** Also create missing parent directories. Default: false. */
   parents?: boolean;

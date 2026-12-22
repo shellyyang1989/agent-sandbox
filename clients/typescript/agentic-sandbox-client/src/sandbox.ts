@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import type * as k8s from "@kubernetes/client-node";
-import { Watch } from "@kubernetes/client-node";
+import { CoreV1Api, Watch } from "@kubernetes/client-node";
 import {
   ProcessHandle,
   type ProcessSession,
@@ -47,7 +47,10 @@ import {
   SANDBOX_PLURAL_NAME,
 } from "./constants.js";
 import {
+  isK8s401,
+  isK8s403,
   isK8s404,
+  isK8s409,
   SandboxClosedError,
   SandboxConnectionError,
   SandboxdApiError,
@@ -74,6 +77,7 @@ import {
 import type { Span, TracerManager } from "./trace-manager.js";
 import { spanErrorStatusCode, withSpan } from "./trace-manager.js";
 import type {
+  CloseOptions,
   DeleteOptions,
   DirectoryListing,
   ExecutionResult,
@@ -258,6 +262,44 @@ function operatingModeOf(obj: Record<string, unknown>): string | undefined {
 function generationOf(obj: Record<string, unknown>): number {
   const metadata = (obj.metadata as Record<string, unknown>) ?? {};
   return typeof metadata.generation === "number" ? metadata.generation : 0;
+}
+
+const DEFAULT_TERMINATION_TIMEOUT_MS = 30_000;
+const TERMINATION_POLL_INTERVAL_MS = 500;
+
+interface DeletionTarget {
+  name: string;
+  uid?: string;
+  gone?: boolean;
+}
+
+interface DeletionSnapshot {
+  claim: DeletionTarget;
+  sandbox: DeletionTarget;
+  pod: DeletionTarget;
+}
+
+function validateCloseTimeoutMs(timeoutMs: number | undefined): number {
+  if (timeoutMs === undefined) return DEFAULT_TERMINATION_TIMEOUT_MS;
+  if (
+    !Number.isInteger(timeoutMs) ||
+    timeoutMs <= 0 ||
+    timeoutMs > 2147483647
+  ) {
+    throw new SandboxError(
+      `timeoutMs must be a positive integer <= 2147483647, got: ${timeoutMs}`,
+      { telemetryCode: "invalid_argument" },
+    );
+  }
+  return timeoutMs;
+}
+
+function metadataUid(obj: unknown): string | undefined {
+  if (typeof obj !== "object" || obj === null) return undefined;
+  const metadata = (obj as { metadata?: unknown }).metadata;
+  if (typeof metadata !== "object" || metadata === null) return undefined;
+  const uid = (metadata as { uid?: unknown }).uid;
+  return typeof uid === "string" && uid !== "" ? uid : undefined;
 }
 
 function podNameOf(obj: Record<string, unknown>): string | undefined {
@@ -670,6 +712,7 @@ export class Sandbox {
   private invalidationPromise: Promise<void> | null = null;
   private releaseLocalPromise: Promise<void> | null = null;
   private deletionPromise: Promise<void> | null = null;
+  private terminationTargets: DeletionSnapshot | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
   private lastModePatch: Promise<unknown> = Promise.resolve();
   private lifecycleUid?: string;
@@ -1278,8 +1321,26 @@ export class Sandbox {
    * the cleanup timeout — is re-thrown as a {@link SandboxError} so callers can
    * retry; the handle is still marked closed and the claim may be re-deleted
    * via {@link SandboxClient.deleteSandbox}.
+   *
+   * With `waitForTermination: true` the claim is deleted with foreground
+   * propagation and the call resolves only after the claim, its Sandbox and
+   * its Pod are gone or replaced by objects with different UIDs. A timeout
+   * rejects with {@link SandboxTimeoutError} and leaves the handle retryable
+   * with another `close({ waitForTermination: true })`.
    */
-  async close(): Promise<void> {
+  async close(options?: CloseOptions): Promise<void> {
+    const waitForTermination = options?.waitForTermination === true;
+    const timeoutMs = waitForTermination
+      ? validateCloseTimeoutMs(options?.timeoutMs)
+      : 0;
+    if (waitForTermination && !this.terminationTargets) {
+      this.terminationTargets = {
+        claim: { name: this.claimName },
+        sandbox: { name: this.sandboxName },
+        pod: { name: this._podName },
+      };
+    }
+
     // Prevent new work immediately so the in-flight count stabilises.
     this._isClosed = true;
     this.connectAbortController.abort(
@@ -1302,11 +1363,239 @@ export class Sandbox {
 
     await this.releaseLocal();
 
-    if (this.claimName) {
+    if (!this.claimName) return;
+
+    if (!waitForTermination) {
       if (!this.deletionPromise) {
         this.deletionPromise = this.deleteClaim();
       }
       await this.deletionPromise;
+      return;
+    }
+
+    const snapshot = this.terminationTargets;
+    if (!snapshot) return;
+    if (!this.deletionPromise) {
+      this.deletionPromise = this.deleteClaimAndWait(snapshot, timeoutMs).catch(
+        (err: unknown) => {
+          // Allow a later close() call to retry the foreground delete and wait.
+          this.deletionPromise = null;
+          throw err;
+        },
+      );
+    }
+    await this.deletionPromise;
+  }
+
+  private async withTerminationDeadline<T>(
+    operation: Promise<T>,
+    deadline: number,
+    what: string,
+    timeoutMs: number,
+  ): Promise<T> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new SandboxTimeoutError(`${what} timed out after ${timeoutMs}ms`);
+    }
+    return raceWithTimeout(operation, remaining, () => {
+      throw new SandboxTimeoutError(`${what} timed out after ${timeoutMs}ms`);
+    });
+  }
+
+  private async deleteClaimAndWait(
+    snapshot: DeletionSnapshot,
+    timeoutMs: number,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    const coreV1Api = this.kubeConfig.makeApiClient(CoreV1Api);
+    await this.resolveDeletionTargets(snapshot, coreV1Api, deadline, timeoutMs);
+    if (!snapshot.claim.gone) {
+      await this.deleteClaimForeground(snapshot.claim.uid, deadline, timeoutMs);
+    }
+    await this.waitForDeletionTargets(snapshot, coreV1Api, deadline, timeoutMs);
+  }
+
+  private async deleteClaimForeground(
+    uid: string | undefined,
+    deadline: number,
+    timeoutMs: number,
+  ): Promise<void> {
+    this.logger.info(`Deleting SandboxClaim: ${this.claimName}`);
+    const request = {
+      group: CLAIM_API_GROUP,
+      version: CLAIM_API_VERSION,
+      namespace: this.namespace,
+      plural: CLAIM_PLURAL_NAME,
+      name: this.claimName,
+      propagationPolicy: "Foreground",
+      ...(uid !== undefined ? { body: { preconditions: { uid } } } : {}),
+    } as Parameters<k8s.CustomObjectsApi["deleteNamespacedCustomObject"]>[0];
+    try {
+      await this.withTerminationDeadline(
+        this.customObjectsApi.deleteNamespacedCustomObject(request),
+        deadline,
+        `SandboxClaim '${this.claimName}' deletion`,
+        timeoutMs,
+      );
+    } catch (err: unknown) {
+      if (err instanceof SandboxTimeoutError) throw err;
+      if (isK8s404(err) || (uid !== undefined && isK8s409(err))) return;
+      this.logger.error(`Error deleting sandbox claim: ${err}`);
+      throw new SandboxError(
+        `Failed to delete SandboxClaim '${this.claimName}' in namespace '${this.namespace}'.`,
+        { cause: err },
+      );
+    }
+  }
+
+  private async readDeletionTarget(
+    kind: "claim" | "sandbox" | "pod",
+    target: DeletionTarget,
+    coreV1Api: k8s.CoreV1Api,
+    deadline: number,
+    timeoutMs: number,
+  ): Promise<{ gone: boolean; uid?: string }> {
+    try {
+      let obj: unknown;
+      if (kind === "claim") {
+        obj = await this.withTerminationDeadline(
+          this.customObjectsApi.getNamespacedCustomObject({
+            group: CLAIM_API_GROUP,
+            version: CLAIM_API_VERSION,
+            namespace: this.namespace,
+            plural: CLAIM_PLURAL_NAME,
+            name: target.name,
+          }),
+          deadline,
+          `SandboxClaim '${target.name}' read`,
+          timeoutMs,
+        );
+      } else if (kind === "sandbox") {
+        obj = await this.withTerminationDeadline(
+          this.customObjectsApi.getNamespacedCustomObject({
+            group: SANDBOX_API_GROUP,
+            version: SANDBOX_API_VERSION,
+            namespace: this.namespace,
+            plural: SANDBOX_PLURAL_NAME,
+            name: target.name,
+          }),
+          deadline,
+          `Sandbox '${target.name}' read`,
+          timeoutMs,
+        );
+      } else {
+        obj = await this.withTerminationDeadline(
+          coreV1Api.readNamespacedPod({
+            name: target.name,
+            namespace: this.namespace,
+          }),
+          deadline,
+          `Pod '${target.name}' read`,
+          timeoutMs,
+        );
+      }
+      return { gone: false, uid: metadataUid(obj) };
+    } catch (err: unknown) {
+      if (err instanceof SandboxTimeoutError) throw err;
+      if (isK8s404(err)) return { gone: true };
+      if (isK8s401(err) || isK8s403(err)) {
+        throw new SandboxError(
+          `Failed to read ${kind} '${target.name}' while waiting for SandboxClaim '${this.claimName}' deletion.`,
+          { cause: err },
+        );
+      }
+      throw err;
+    }
+  }
+
+  private async resolveDeletionTargets(
+    snapshot: DeletionSnapshot,
+    coreV1Api: k8s.CoreV1Api,
+    deadline: number,
+    timeoutMs: number,
+  ): Promise<void> {
+    const targets: Array<["claim" | "sandbox" | "pod", DeletionTarget]> = [
+      ["claim", snapshot.claim],
+      ["sandbox", snapshot.sandbox],
+      ["pod", snapshot.pod],
+    ];
+    for (const [kind, target] of targets) {
+      if (!target.name || target.gone || target.uid !== undefined) continue;
+      try {
+        const result = await this.readDeletionTarget(
+          kind,
+          target,
+          coreV1Api,
+          deadline,
+          timeoutMs,
+        );
+        if (result.gone) {
+          target.gone = true;
+        } else if (result.uid !== undefined) {
+          target.uid = result.uid;
+        }
+      } catch (err: unknown) {
+        if (err instanceof SandboxError) throw err;
+        // Transient read errors leave the UID unknown; the wait loop retries.
+      }
+    }
+  }
+
+  private async waitForDeletionTargets(
+    snapshot: DeletionSnapshot,
+    coreV1Api: k8s.CoreV1Api,
+    deadline: number,
+    timeoutMs: number,
+  ): Promise<void> {
+    let pending: Array<["claim" | "sandbox" | "pod", DeletionTarget]> = [];
+    const targets: Array<["claim" | "sandbox" | "pod", DeletionTarget]> = [
+      ["claim", snapshot.claim],
+      ["sandbox", snapshot.sandbox],
+      ["pod", snapshot.pod],
+    ];
+    for (const [kind, target] of targets) {
+      if (target.name && !target.gone) pending.push([kind, target]);
+    }
+    if (pending.length === 0) return;
+    let lastError: unknown;
+    while (true) {
+      const remaining: typeof pending = [];
+      for (const [kind, target] of pending) {
+        try {
+          const result = await this.readDeletionTarget(
+            kind,
+            target,
+            coreV1Api,
+            deadline,
+            timeoutMs,
+          );
+          if (result.gone) continue;
+          if (
+            target.uid !== undefined &&
+            result.uid !== undefined &&
+            result.uid !== target.uid
+          ) {
+            continue;
+          }
+          remaining.push([kind, target]);
+        } catch (err: unknown) {
+          if (err instanceof SandboxError) throw err;
+          lastError = err;
+          remaining.push([kind, target]);
+        }
+      }
+      if (remaining.length === 0) return;
+      pending = remaining;
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        throw new SandboxTimeoutError(
+          `SandboxClaim '${this.claimName}' resources were not deleted within ${timeoutMs}ms.`,
+          lastError !== undefined ? { cause: lastError } : undefined,
+        );
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, Math.min(TERMINATION_POLL_INTERVAL_MS, left));
+      });
     }
   }
 

@@ -276,29 +276,201 @@ func (h *K8sHelper) deleteClaimWithOptions(ctx context.Context, name, namespace 
 	return nil
 }
 
-// waitForClaimDeleted waits until the claim is gone or replaced by a claim
-// with a different UID. Foreground deletion keeps the claim until the
-// dependents the garbage collector has seen are gone.
-func (h *K8sHelper) waitForClaimDeleted(ctx context.Context, name, namespace string, uid types.UID) error {
-	if name == "" {
-		return nil
+// deletionRef identifies one Kubernetes object a foreground delete must
+// outlive. An empty name skips the target. uid pins the identity when known;
+// gone records that the object was absent before the delete started.
+type deletionRef struct {
+	name string
+	uid  types.UID
+	gone bool
+}
+
+// deletionTargets is the identity snapshot of the Claim, Sandbox and Pod a
+// handle close waits for.
+type deletionTargets struct {
+	claim   deletionRef
+	sandbox deletionRef
+	pod     deletionRef
+}
+
+// deletionObjectKind selects which client reads a deletion target.
+type deletionObjectKind int
+
+const (
+	deletionClaim deletionObjectKind = iota
+	deletionSandbox
+	deletionPod
+)
+
+func (k deletionObjectKind) String() string {
+	switch k {
+	case deletionClaim:
+		return "claim"
+	case deletionSandbox:
+		return "sandbox"
+	case deletionPod:
+		return "pod"
 	}
-	var lastErr error
-	err := wait.PollUntilContextCancel(ctx, claimDeletePollInterval, true, func(ctx context.Context) (bool, error) {
-		claim, err := h.ExtensionsClient.SandboxClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	return "object"
+}
+
+type deletionTargetProbe struct {
+	kind deletionObjectKind
+	ref  deletionRef
+}
+
+func (t deletionTargets) probes() []deletionTargetProbe {
+	var probes []deletionTargetProbe
+	for _, p := range []deletionTargetProbe{
+		{deletionClaim, t.claim},
+		{deletionSandbox, t.sandbox},
+		{deletionPod, t.pod},
+	} {
+		if p.ref.name != "" && !p.ref.gone {
+			probes = append(probes, p)
+		}
+	}
+	return probes
+}
+
+// mergeDeletionTargets keeps identities learned by an earlier snapshot and
+// fills in anything the current handle state still provides.
+func mergeDeletionTargets(prev, next deletionTargets) deletionTargets {
+	return deletionTargets{
+		claim:   mergeDeletionRef(prev.claim, next.claim),
+		sandbox: mergeDeletionRef(prev.sandbox, next.sandbox),
+		pod:     mergeDeletionRef(prev.pod, next.pod),
+	}
+}
+
+func mergeDeletionRef(prev, next deletionRef) deletionRef {
+	if prev.name == "" {
+		return next
+	}
+	if next.name != "" && next.name != prev.name {
+		return next
+	}
+	if prev.uid == "" {
+		prev.uid = next.uid
+	}
+	if next.gone {
+		prev.gone = true
+	}
+	return prev
+}
+
+func (h *K8sHelper) getDeletionTargetUID(ctx context.Context, namespace string, probe deletionTargetProbe) (types.UID, error) {
+	switch probe.kind {
+	case deletionClaim:
+		if h.ExtensionsClient == nil {
+			return "", fmt.Errorf("sandbox: extensions client is not configured")
+		}
+		obj, err := h.ExtensionsClient.SandboxClaims(namespace).Get(ctx, probe.ref.name, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		return obj.UID, nil
+	case deletionSandbox:
+		if h.AgentsClient == nil {
+			return "", fmt.Errorf("sandbox: agents client is not configured")
+		}
+		obj, err := h.AgentsClient.Sandboxes(namespace).Get(ctx, probe.ref.name, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		return obj.UID, nil
+	case deletionPod:
+		if h.CoreClient == nil {
+			return "", fmt.Errorf("sandbox: core client is not configured")
+		}
+		obj, err := h.CoreClient.Pods(namespace).Get(ctx, probe.ref.name, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		return obj.UID, nil
+	}
+	return "", fmt.Errorf("sandbox: unknown deletion target kind %d", probe.kind)
+}
+
+// resolveDeletionTargetUIDs pins the pre-delete UID of each target that the
+// handle does not already know. A 404 means the object is already gone;
+// authorization errors fail the close; transient errors leave the UID unknown
+// so the wait loop can retry the read.
+func (h *K8sHelper) resolveDeletionTargetUIDs(ctx context.Context, namespace string, targets *deletionTargets) error {
+	refs := []struct {
+		kind deletionObjectKind
+		ref  *deletionRef
+	}{
+		{deletionClaim, &targets.claim},
+		{deletionSandbox, &targets.sandbox},
+		{deletionPod, &targets.pod},
+	}
+	for _, r := range refs {
+		if r.ref.name == "" || r.ref.uid != "" || r.ref.gone {
+			continue
+		}
+		uid, err := h.getDeletionTargetUID(ctx, namespace, deletionTargetProbe{r.kind, *r.ref})
 		switch {
 		case err == nil:
-			return uid != "" && claim.UID != uid, nil
+			r.ref.uid = uid
 		case k8serrors.IsNotFound(err):
-			return true, nil
+			r.ref.gone = true
 		case k8serrors.IsForbidden(err) || k8serrors.IsUnauthorized(err):
-			return false, err
+			return fmt.Errorf("sandbox: cannot read %s %s before deletion: %w", r.kind, r.ref.name, err)
 		}
-		// Keep the last transient error when the deadline cancels the GET.
-		if ctx.Err() == nil {
-			lastErr = err
+	}
+	return nil
+}
+
+// waitForDeletionTargets waits until every target in the given snapshots is
+// gone or replaced by an object with a different UID. It reads each object by
+// name, fails fast on authorization errors, retries transient errors, and
+// keeps the last transient error when the budget runs out.
+func (h *K8sHelper) waitForDeletionTargets(ctx context.Context, namespace string, targetSets ...deletionTargets) error {
+	var pending []deletionTargetProbe
+	var names []string
+	seen := make(map[string]bool)
+	for _, set := range targetSets {
+		for _, probe := range set.probes() {
+			key := probe.kind.String() + "/" + probe.ref.name
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			pending = append(pending, probe)
+			names = append(names, probe.kind.String()+" "+probe.ref.name)
 		}
-		return false, nil
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	label := strings.Join(names, ", ")
+
+	var lastErr error
+	err := wait.PollUntilContextCancel(ctx, claimDeletePollInterval, true, func(ctx context.Context) (bool, error) {
+		var remaining []deletionTargetProbe
+		for _, probe := range pending {
+			uid, err := h.getDeletionTargetUID(ctx, namespace, probe)
+			switch {
+			case err == nil:
+				if probe.ref.uid != "" && uid != probe.ref.uid {
+					continue // same-name replacement, not our target
+				}
+				remaining = append(remaining, probe)
+			case k8serrors.IsNotFound(err):
+				// gone
+			case k8serrors.IsForbidden(err) || k8serrors.IsUnauthorized(err):
+				return false, err
+			default:
+				// Keep the last transient error when the deadline cancels the GET.
+				if ctx.Err() == nil {
+					lastErr = err
+				}
+				remaining = append(remaining, probe)
+			}
+		}
+		pending = remaining
+		return len(pending) == 0, nil
 	})
 	if err == nil {
 		return nil
@@ -307,9 +479,20 @@ func (h *K8sHelper) waitForClaimDeleted(ctx context.Context, name, namespace str
 		err = errors.Join(err, lastErr)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%w: waiting for claim %s to be deleted: %w", ErrTimeout, name, err)
+		return fmt.Errorf("%w: waiting for %s to be deleted: %w", ErrTimeout, label, err)
 	}
-	return fmt.Errorf("sandbox: waiting for claim %s to be deleted: %w", name, err)
+	return fmt.Errorf("sandbox: waiting for %s to be deleted: %w", label, err)
+}
+
+// waitForClaimDeleted waits until the claim is gone or replaced by a claim
+// with a different UID.
+func (h *K8sHelper) waitForClaimDeleted(ctx context.Context, name, namespace string, uid types.UID) error {
+	if name == "" {
+		return nil
+	}
+	return h.waitForDeletionTargets(ctx, namespace, deletionTargets{
+		claim: deletionRef{name: name, uid: uid},
+	})
 }
 
 // terminalReadyReasons are Ready=False reasons that the claim and Sandbox

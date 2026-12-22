@@ -15,12 +15,18 @@
 """Async handle for one running Sandbox and its local client resources."""
 
 import asyncio
+import inspect
 import logging
 import time
 from typing import Any, Callable, Literal
 
 from .async_connector import AsyncSandboxConnector
 from .async_k8s_helper import AsyncK8sHelper
+from .k8s_helper import (
+    DeletionSnapshot,
+    DeletionTarget,
+    validate_termination_timeout,
+)
 from .commands.async_command_executor import AsyncCommandExecutor
 from .constants import POD_NAME_ANNOTATION
 from .exceptions import SandboxError, SandboxNotFoundError
@@ -38,6 +44,12 @@ from .utils import select_pod_ip, extract_sandbox_name_hash
 from .watcher.async_file_watcher import AsyncFileWatcher
 
 logger = logging.getLogger(__name__)
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
 class AsyncSandbox:
@@ -109,6 +121,7 @@ class AsyncSandbox:
         self._is_closed = False
         self._pod_name: str | None = None
         self._sandbox_name_hash: str | None = None
+        self._termination_targets: DeletionSnapshot | None = None
 
     async def suspend(self, *, timeout: int = 180) -> None:
         """Suspend the Sandbox and wait for the controller to report `Suspended`.
@@ -357,7 +370,17 @@ class AsyncSandbox:
         self._watcher = None
         self._is_closed = True
 
-    async def terminate(self) -> None:
+    async def _pod_name_before_close(self) -> str:
+        if self._pod_name is not None:
+            return self._pod_name
+        try:
+            return await self.get_pod_name()
+        except Exception as exc:
+            if getattr(exc, "status", None) in (401, 403):
+                raise
+            return self.sandbox_id
+
+    async def terminate(self, *, wait: bool = False, timeout: float = 30.0) -> None:
         """
         Permanent deletion of all server side infrastructure and client side connection.
 
@@ -365,14 +388,50 @@ class AsyncSandbox:
         cleared so later calls are a local no-op and do not issue another DELETE.
         If the claim is already gone remotely, ``delete_sandbox_claim`` treats a
         404 as success rather than raising.
+
+        With ``wait=True`` the claim is deleted with foreground propagation and
+        this call waits until the claim, its Sandbox and its Pod are gone (or
+        replaced by objects with different UIDs), bounded by ``timeout`` seconds.
         """
+        snapshot = self._termination_targets
+        pod_name = self.sandbox_id
+        if wait:
+            timeout = validate_termination_timeout(timeout)
+            if snapshot is None:
+                pod_name = await self._pod_name_before_close()
+            elif snapshot.pod is not None:
+                pod_name = snapshot.pod.name
+
         await self.close_connection()
 
         if not self.claim_name:
             # Already deleted (or never successfully created a claim).
             return
 
-        await self.k8s_helper.delete_sandbox_claim(self.claim_name, self.namespace)
+        if not wait:
+            await self.k8s_helper.delete_sandbox_claim(self.claim_name, self.namespace)
+        else:
+            if snapshot is None:
+                snapshot = DeletionSnapshot(
+                    claim=DeletionTarget(name=self.claim_name),
+                    sandbox=DeletionTarget(name=self.sandbox_id),
+                    pod=DeletionTarget(name=pod_name),
+                )
+            self._termination_targets = snapshot
+            await _maybe_await(
+                self.k8s_helper.resolve_deletion_targets(snapshot, self.namespace)
+            )
+            if not snapshot.claim.gone:
+                await self.k8s_helper.delete_sandbox_claim(
+                    self.claim_name, self.namespace,
+                    expected_uid=snapshot.claim.uid,
+                    propagation_policy="Foreground",
+                )
+            await _maybe_await(
+                self.k8s_helper.wait_for_deletion(
+                    snapshot, self.namespace, timeout=timeout,
+                )
+            )
 
         # The client stops tracking the handle here because its claim is gone. Call
         # _on_terminated before clearing claim_name, because that name is the client's key.
@@ -383,3 +442,4 @@ class AsyncSandbox:
 
         # Clear only after success so a failed delete can be retried.
         self.claim_name = None
+        self._termination_targets = None

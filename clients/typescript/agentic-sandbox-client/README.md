@@ -399,6 +399,34 @@ console.log((await sandbox.commands.run("cat", ["/workspace/note.txt"])).stdout)
 
 Data on a persistent volume survives. Processes, memory, and `emptyDir` volumes do not. Both methods reject on failure and take `timeoutMs` (180000 by default) and `signal`. A call that times out or is aborted stops waiting at once, but a Kubernetes request already sent is not cancelled, so a late `patch` can still take effect. The next call waits for that `patch` to settle before it reads the Sandbox. `suspend()` and `resume()` watch the Sandbox and need `get`, `patch`, and `watch` on `sandboxes`.
 
+### Close and wait for termination
+
+`close()` deletes the SandboxClaim and returns once the API server accepts the
+delete. Pass `waitForTermination: true` to delete the claim with foreground
+propagation and wait until the claim, its Sandbox and its Pod are all gone (or
+replaced by objects with different UIDs):
+
+```ts
+await sandbox.close({ waitForTermination: true, timeoutMs: 60_000 });
+```
+
+`CloseOptions` is exported alongside the other types. `waitForTermination`
+defaults to `false` and keeps the existing cleanup behavior; `timeoutMs`
+defaults to 30000 and must be a positive integer no larger than 2147483647, or
+`close()` rejects before sending any delete. The wait reads the claim, its
+Sandbox and its Pod by name, so the credentials need `get` on `sandboxclaims`,
+`sandboxes` and `pods`, in addition to `delete` on `sandboxclaims`; delete-only
+permissions fail once waiting is enabled. Thirty seconds can be shorter than
+the Pod's termination grace period, so raise `timeoutMs` when Pods need longer.
+
+On timeout `close()` rejects with `SandboxTimeoutError` and does not delete the
+Sandbox or Pod or force cleanup; the claim stays in the cluster. A failed or
+timed-out wait clears the cached deletion promise, so calling `close({ waitForTermination: true })`
+again continues waiting. A successful close is cached, so repeated `close()`
+calls are idempotent. The client-level `deleteSandbox()` does not add this wait:
+it closes tracked handles with their default cleanup and deletes untracked
+claims without waiting.
+
 ### GKE Pod Snapshots
 
 The opt-in [`gke-extensions/snapshots`](src/gke-extensions/snapshots/) module adds GKE Pod Snapshot support: snapshot a running sandbox, suspend with a snapshot, resume from the latest snapshot, or restore a specific one. It requires the GKE Pod Snapshot Controller; see the module README for setup.

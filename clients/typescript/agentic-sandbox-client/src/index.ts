@@ -50,6 +50,7 @@ export {
 export { Sandbox } from "./sandbox.js";
 export { SandboxClient } from "./sandbox-client.js";
 export type {
+  CloseOptions,
   CreateSandboxOptions,
   DeleteOptions,
   DirectoryListing,

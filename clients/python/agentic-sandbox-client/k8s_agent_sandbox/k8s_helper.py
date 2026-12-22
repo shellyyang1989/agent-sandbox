@@ -15,6 +15,7 @@
 import logging
 import math
 import time
+from dataclasses import dataclass
 from itertools import chain
 from datetime import UTC, datetime
 from typing import Any, List, cast
@@ -46,6 +47,54 @@ from .constants import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class DeletionTarget:
+    """Identity of one object a foreground delete must outlive."""
+
+    name: str
+    uid: str | None = None
+    gone: bool = False
+
+
+@dataclass
+class DeletionSnapshot:
+    """Claim, Sandbox and Pod identities fixed before a terminating delete."""
+
+    claim: DeletionTarget
+    sandbox: DeletionTarget | None
+    pod: DeletionTarget | None
+
+    def probes(self) -> list[tuple[str, DeletionTarget]]:
+        probes: list[tuple[str, DeletionTarget]] = []
+        for kind, target in (("claim", self.claim), ("sandbox", self.sandbox), ("pod", self.pod)):
+            if target is not None and target.name and not target.gone:
+                probes.append((kind, target))
+        return probes
+
+
+def validate_termination_timeout(timeout: float) -> float:
+    """Reject non-finite or non-positive wait budgets before deleting."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError("timeout must be a finite positive number")
+    value = float(timeout)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("timeout must be a finite positive number")
+    return value
+
+
+def object_uid(obj: Any) -> str | None:
+    """Read metadata.uid from a decoded custom object or a Kubernetes model."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        metadata = obj.get("metadata") or {}
+        uid = metadata.get("uid") if isinstance(metadata, dict) else None
+    else:
+        metadata = getattr(obj, "metadata", None)
+        uid = getattr(metadata, "uid", None)
+    return str(uid) if uid else None
 
 
 class K8sHelper:
@@ -378,7 +427,7 @@ class K8sHelper:
 
     def delete_sandbox_claim(
         self, name: str, namespace: str, _request_timeout: float | tuple[float, float] | None = None,
-        *, expected_uid: str | None = None,
+        *, expected_uid: str | None = None, propagation_policy: str | None = None,
     ) -> None:
         """Deletes a SandboxClaim custom resource.
 
@@ -386,16 +435,21 @@ class K8sHelper:
             _request_timeout: Optional timeout (seconds, or a ``(connect, read)``
                 pair) forwarded to the underlying urllib3-based request.
             expected_uid: If provided, delete only the Claim with this UID.
+            propagation_policy: Optional deletion propagation policy, e.g.
+                ``"Foreground"``.
         """
         # An empty or "." name would DELETE the collection URL and remove every
         # claim in the namespace.
         if not is_valid_dns_subdomain(name):
             return
         delete_kwargs: dict[str, Any] = {}
-        if expected_uid is not None:
-            delete_kwargs["body"] = client.V1DeleteOptions(
-                preconditions=client.V1Preconditions(uid=expected_uid)
-            )
+        if expected_uid is not None or propagation_policy is not None:
+            body_kwargs: dict[str, Any] = {}
+            if expected_uid is not None:
+                body_kwargs["preconditions"] = client.V1Preconditions(uid=expected_uid)
+            if propagation_policy is not None:
+                body_kwargs["propagation_policy"] = propagation_policy
+            delete_kwargs["body"] = client.V1DeleteOptions(**body_kwargs)
         try:
             self.custom_objects_api.delete_namespaced_custom_object(
                 group=CLAIM_API_GROUP,
@@ -408,9 +462,11 @@ class K8sHelper:
             )
             logger.info(f"Terminated SandboxClaim: {name}")
         except client.ApiException as e:
-            if e.status != 404:
-                logger.error(f"Error terminating SandboxClaim {name}: {e}")
-                raise
+            if e.status == 404 or (e.status == 409 and expected_uid is not None):
+                logger.info(f"SandboxClaim {name} already gone or replaced: {e.status}")
+                return
+            logger.error(f"Error terminating SandboxClaim {name}: {e}")
+            raise
 
     def patch_sandbox_operating_mode(
         self, name: str, namespace: str, mode: str, uid: str,
@@ -478,6 +534,96 @@ class K8sHelper:
             if e.status == 404:
                 return None
             raise
+
+    def get_pod(
+        self, name: str, namespace: str,
+        _request_timeout: float | tuple[float, float] | None = None,
+    ) -> Any:
+        """Gets a Pod by name (or ``None`` if it doesn't exist)."""
+        try:
+            return self.core_v1_api.read_namespaced_pod(
+                name=name, namespace=namespace, _request_timeout=_request_timeout,
+            )
+        except client.ApiException as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def _get_deletion_object(self, kind: str, name: str, namespace: str) -> Any:
+        if kind == "claim":
+            return self.get_sandbox_claim(name, namespace)
+        if kind == "sandbox":
+            return self.get_sandbox(name, namespace)
+        if kind == "pod":
+            return self.get_pod(name, namespace)
+        raise ValueError(f"unknown deletion target kind: {kind}")
+
+    def resolve_deletion_targets(self, snapshot: DeletionSnapshot, namespace: str) -> None:
+        """Pin the pre-delete UID of each target the handle does not know yet.
+
+        A 404 marks the object as already gone, authorization errors fail fast,
+        and transient errors leave the UID unknown so the wait loop retries.
+        """
+        for kind, target in snapshot.probes():
+            if target.uid is not None:
+                continue
+            try:
+                obj = self._get_deletion_object(kind, target.name, namespace)
+            except client.ApiException as e:
+                if e.status in (401, 403):
+                    raise
+                continue
+            except Exception:
+                continue
+            if obj is None:
+                target.gone = True
+            else:
+                uid = object_uid(obj)
+                if uid is not None:
+                    target.uid = uid
+
+    def wait_for_deletion(
+        self, snapshot: DeletionSnapshot, namespace: str, *,
+        timeout: float, poll_interval: float = 0.5,
+    ) -> None:
+        """Wait until every target is gone or replaced by a different UID."""
+        pending = snapshot.probes()
+        if not pending:
+            return
+        deadline = time.monotonic() + timeout
+        last_error: Exception | None = None
+        while True:
+            remaining: list[tuple[str, DeletionTarget]] = []
+            for kind, target in pending:
+                try:
+                    obj = self._get_deletion_object(kind, target.name, namespace)
+                except client.ApiException as e:
+                    if e.status in (401, 403):
+                        raise
+                    last_error = e
+                    remaining.append((kind, target))
+                    continue
+                except Exception as e:
+                    last_error = e
+                    remaining.append((kind, target))
+                    continue
+                if obj is None:
+                    continue
+                uid = object_uid(obj)
+                if target.uid is not None and uid is not None and uid != target.uid:
+                    continue
+                remaining.append((kind, target))
+            if not remaining:
+                return
+            pending = remaining
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                if last_error is not None:
+                    raise TimeoutError(
+                        f"Timed out waiting for sandbox resources to be deleted: {last_error}"
+                    ) from last_error
+                raise TimeoutError("Timed out waiting for sandbox resources to be deleted")
+            time.sleep(min(poll_interval, remaining_time))
 
     def list_sandbox_claims(self, namespace: str, label_selector: str | None = None) -> List[str]:
         """Lists all SandboxClaim custom resources in a namespace.
